@@ -6,11 +6,12 @@ import { catchError, of, startWith, switchMap } from 'rxjs';
 import { CheckApiService } from '../../core/check-api.service';
 import { CheckFlowService } from '../../core/check-flow.service';
 import { Finding, parseCheckId, repositoryUrlError, Severity } from '../../core/check.models';
+import { CheckStatusComponent } from '../waiting/check-status.component';
 
 @Component({
   selector: 'app-report',
   standalone: true,
-  imports: [DecimalPipe, RouterLink],
+  imports: [DecimalPipe, RouterLink, CheckStatusComponent],
   templateUrl: './report.component.html',
 })
 export class ReportComponent {
@@ -23,6 +24,8 @@ export class ReportComponent {
     const cached = this.flow.reports()[id];
     return cached ? of(cached) : this.api.report(id).pipe(startWith(undefined), catchError(() => of(null)));
   })));
+  readonly recommendations = computed(() => this.report()?.recommendations ?? []);
+  readonly customAssessments = computed(() => this.report()?.customAssessments ?? []);
   readonly filter = signal<Severity | 'ALL'>('ALL');
   readonly filters: { key: Severity | 'ALL'; label: string }[] = [
     { key: 'ALL', label: 'Все замечания' }, { key: 'ERROR', label: 'Ошибки' },

@@ -2,7 +2,7 @@ package com.airepo.web.service
 
 import com.airepo.domain.AnalysisReport
 import com.airepo.domain.CheckStatus
-import com.airepo.domain.CustomResult
+import com.airepo.domain.CustomCriterion
 import com.airepo.domain.RepositorySource
 import com.airepo.domain.SourceType
 import com.airepo.ingestion.ProjectLoader
@@ -11,6 +11,7 @@ import com.airepo.storage.entity.ProjectCheckEntity
 import com.airepo.storage.service.ProjectCheckService
 import com.airepo.web.dto.CheckResponse
 import com.airepo.web.dto.CreateCheckRequest
+import com.airepo.web.dto.CustomCriterionDto
 import com.airepo.web.dto.CustomCriterion
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -37,10 +38,12 @@ class CheckOrchestrator(
     private val reportService: ReportService,
 ) {
 
-    /** Создаёт одну задачу в статусе PENDING. */
+    /** Создаёт одну задачу в статусе PENDING вместе с пользовательскими критериями. */
     fun create(req: CreateCheckRequest): CheckResponse {
         if (!isValidUrl(req.value)) throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Недопустимая ссылка")
         val source = RepositorySource(type = req.type, value = req.value)
+        val customCriteria = req.customCriteria.map { it.toDomain() }
+//        return checkService.create(source, customCriteria).toResponse()
         return checkService.create(source, criteriaJson(req.customCriteria)).toResponse()
     }
 
@@ -68,7 +71,7 @@ class CheckOrchestrator(
      */
     fun archive(file: MultipartFile, criteria: List<CustomCriterion>): List<CheckResponse> {
         val name = file.originalFilename.orEmpty().lowercase()
-        
+
         if (file.size > 50L * 1024 * 1024) throw ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE)
         val bytes = file.bytes
 
@@ -142,9 +145,10 @@ class CheckOrchestrator(
         if (!checkService.start(id)) throw ResponseStatusException(HttpStatus.CONFLICT, "Проверка уже запускалась")
         try {
             val source = RepositorySource(type = entity.sourceType, value = entity.sourceValue)
+            val customCriteria = checkService.findCustomCriteria(id)
             val loaded = loader.load(source, entity.archive)
             val report = try {
-                val base = reportService.analyze(loaded, checkId = id)
+                val base = reportService.analyze(loaded, checkId = id, customCriteria = customCriteria)
                 val custom = json.readTree(entity.criteriaJson ?: "[]").map { rule ->
                     val description = rule["description"].asText()
                     val score = fileScore(loaded.rootDir, description)
@@ -172,6 +176,12 @@ class CheckOrchestrator(
         return if (path.toRealPath().startsWith(root.toRealPath())) 100 else 0
     }
 }
+
+private fun CustomCriterionDto.toDomain() = CustomCriterion(
+    name = name,
+    scale = scale,
+    description = description,
+)
 
 private fun ProjectCheckEntity.toResponse() = CheckResponse(
     id = id,

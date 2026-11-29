@@ -57,3 +57,10 @@ airepo:
       php: ${AIREPO_TESTS_IMAGE_PHP:}
       rust: ${AIREPO_TESTS_IMAGE_RUST:}
       node: ${AIREPO_TESTS_IMAGE_NODE:}
+
+agent:
+  enabled: ${AGENT_ENABLED:false}
+  base-url: ${AGENT_BASE_URL:http://localhost:11434}
+  model: ${AGENT_MODEL:qwen3:8b}
+  api-key: ${AGENT_API_KEY:}
+  timeout: ${AGENT_TIMEOUT:120s}

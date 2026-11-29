@@ -2,30 +2,14 @@ package com.airepo.analyzer.tests.stack
 
 /**
  * Формат файла с результатом покрытия.
- *
- * Парсеры для этих форматов живут в пакете `coverage`: большинство
- * современных инструментов умеют отдавать один из них.
  */
 enum class CoverageFormat {
-    /** JaCoCo XML (`build/reports/jacoco/test/jacocoTestReport.xml`, `target/site/jacoco/jacoco.xml`). */
     JACOCO_XML,
-
-    /** Cobertura XML (pytest-cov, .NET XPlat Code Coverage). */
     COBERTURA_XML,
-
-    /** LCOV (`coverage/lcov.info`). */
     LCOV,
-
-    /** Go cover profile (`coverage.out`). */
     GO_COVER,
-
-    /** Clover XML (PHPUnit). */
     CLOVER_XML,
-
-    /** SimpleCov JSON (`coverage/.resultset.json`, Ruby). */
     SIMPLECOV_JSON,
-
-    /** Istanbul `coverage-summary.json` (Jest/Vitest/nyc). */
     ISTANBUL_JSON,
 }
 
@@ -43,26 +27,46 @@ data class CoverageArtifact(
         require(glob.isNotBlank()) { "Coverage artifact glob must not be blank" }
     }
 
-    /** Имя файла без каталогов — используется для поиска артефактов внутри контейнера. */
+    /** Имя файла без каталогов. */
     val fileName: String get() = glob.substringAfterLast('/').ifBlank { glob }
+
+    /**
+     * Шаблоны для `find . -type f -path ...` относительно `/workspace`.
+     * Не цепляет посторонние `*.xml` по всему репозиторию.
+     */
+    fun findPathPatterns(): List<String> {
+        val normalized = glob.trim().replace('\\', '/').trimStart('/')
+        val base = if (normalized.startsWith("**/")) {
+            "*/" + normalized.removePrefix("**/")
+        } else {
+            "./$normalized"
+        }
+        return expandDoubleStar(base).distinct()
+    }
+
+    private fun expandDoubleStar(pattern: String): List<String> {
+        val idx = pattern.indexOf("/**/")
+        if (idx < 0) return listOf(pattern.replace("**", "*"))
+        val prefix = pattern.substring(0, idx)
+        val suffix = pattern.substring(idx + 4)
+        return expandDoubleStar("$prefix/$suffix") + expandDoubleStar("$prefix/*/$suffix")
+    }
 }
 
 /**
  * Описание одного проекта/стека, который нужно прогнать в изолированной среде.
  *
- * План полностью декларативный: раннер не знает ничего про конкретный язык,
- * он лишь копирует проект, выполняет команды и забирает артефакты покрытия.
- *
  * @param id                идентификатор стека (`gradle`, `maven`, `node`, ...) — ключ для переопределения образа
  * @param displayName       человекочитаемое имя для отчёта
  * @param image             Docker-образ по умолчанию
  * @param workingDirectory  каталог проекта относительно корня репозитория (`"."` — корень)
- * @param bootstrapCommands команды подготовки (установка зависимостей); ошибки не прерывают запуск
- * @param testCommand       команда запуска тестов с флагами сбора покрытия
+ * @param bootstrapCommands команды подготовки (зависимости и инструменты покрытия; выполняются в фазе 1)
+ * @param testCommand       команда запуска тестов с флагами сбора покрытия (выполняется в фазе 2 без сети)
+ * @param postTestCommands  команды генерации отчёта после тестов (выполняются даже при падении тестов)
  * @param coverageArtifacts файлы покрытия, которые нужно забрать из контейнера
- * @param injectedFiles     файлы, которые нужно доложить в копию проекта (например, init-скрипт JaCoCo)
+ * @param injectedFiles     файлы, которые нужно доложить в копию проекта (init-скрипт JaCoCo, preload и т.п.)
  * @param environment       переменные окружения для контейнера
- * @param notes             пояснения, попадающие в отчёт только при проблемах
+ * @param notes             пояснения, попадающие в отчёт при отсутствии покрытия
  */
 data class TestStackPlan(
     val id: String,
@@ -71,6 +75,7 @@ data class TestStackPlan(
     val workingDirectory: String = ".",
     val bootstrapCommands: List<List<String>> = emptyList(),
     val testCommand: List<String>,
+    val postTestCommands: List<List<String>> = emptyList(),
     val coverageArtifacts: List<CoverageArtifact> = emptyList(),
     val injectedFiles: Map<String, String> = emptyMap(),
     val environment: Map<String, String> = emptyMap(),

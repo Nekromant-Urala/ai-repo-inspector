@@ -28,18 +28,32 @@ logging:
 
 airepo:
   tests:
-    # Критерий «Покрытие тестами»: статический анализ + изолированный запуск тестов.
+    # Критерий «Покрытие тестами»: статический анализ + двухфазный изолированный запуск тестов.
     # AUTO — Docker, если доступен; STATIC_ONLY — без запуска тестов.
     enabled: ${AIREPO_TESTS_ENABLED:true}
     mode: ${AIREPO_TESTS_MODE:AUTO}
     allow-local-execution: ${AIREPO_TESTS_ALLOW_LOCAL:false}
+    prepare-timeout: ${AIREPO_TESTS_PREPARE_TIMEOUT:10m}
     timeout: ${AIREPO_TESTS_TIMEOUT:10m}
+    total-timeout: ${AIREPO_TESTS_TOTAL_TIMEOUT:20m}
     target-coverage: ${AIREPO_TESTS_TARGET_COVERAGE:80}
     warning-coverage: ${AIREPO_TESTS_WARNING_COVERAGE:50}
     sandbox:
-      # none — полностью герметичный прогон (зависимости должны быть в образе/проекте).
+      # Сеть фазы установки зависимостей (bridge | none).
       network: ${AIREPO_TESTS_NETWORK:bridge}
+      # true — тесты выполняются в отдельном контейнере с --network none.
+      isolate-test-network: ${AIREPO_TESTS_ISOLATE_TEST_NETWORK:true}
+      user: ${AIREPO_TESTS_USER:1000:1000}
       memory: ${AIREPO_TESTS_MEMORY:2g}
       cpus: ${AIREPO_TESTS_CPUS:2.0}
-      tmpfs-size: ${AIREPO_TESTS_TMPFS_SIZE:2g}
+      tmpfs-size: ${AIREPO_TESTS_TMPFS_SIZE:256m}
       pids-limit: ${AIREPO_TESTS_PIDS_LIMIT:512}
+      max-concurrent-runs: ${AIREPO_TESTS_MAX_CONCURRENT_RUNS:2}
+      reuse-cache-volumes: ${AIREPO_TESTS_REUSE_CACHE:false}
+    # Переопределения образов (по умолчанию используются официальные публичные образы).
+    # Для сбора покрытия PHP/Rust можно собрать docker/sandboxes/{php,rust}.Dockerfile
+    # и задать переменные AIREPO_TESTS_IMAGE_PHP / AIREPO_TESTS_IMAGE_RUST.
+    images:
+      php: ${AIREPO_TESTS_IMAGE_PHP:}
+      rust: ${AIREPO_TESTS_IMAGE_RUST:}
+      node: ${AIREPO_TESTS_IMAGE_NODE:}

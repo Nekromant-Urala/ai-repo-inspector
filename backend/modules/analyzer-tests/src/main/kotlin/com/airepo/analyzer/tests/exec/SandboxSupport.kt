@@ -14,7 +14,7 @@ import java.time.Duration
 import java.util.Comparator
 import java.util.concurrent.TimeUnit
 
-/** Ошибка лимитов копии проекта. */
+/** Ошибка лимитов копии проекта или архива артефактов. */
 class WorkspaceLimitException(message: String) : IllegalStateException(message)
 
 /** POSIX-экранирование команд для скрипта внутри контейнера. */
@@ -38,7 +38,6 @@ internal object Output {
 
     fun stripAnsi(text: String): String = text.replace(ANSI, "")
 
-    /** Оставляет только «хвост» вывода, чтобы не раздувать отчёт. */
     fun tail(text: String, maxChars: Int): String {
         if (maxChars <= 0 || text.length <= maxChars) return text
         return "…\n" + text.substring(text.length - maxChars)
@@ -55,27 +54,22 @@ internal data class ProcessResult(
 
 /**
  * Подготовка песочницы и запуск процессов.
- *
- * Копия проекта создаётся во временном каталоге: оригинальный репозиторий
- * никогда не изменяется и не монтируется в контейнер напрямую.
  */
 internal object Sandbox {
 
-    /** Каталоги, которые не переносим в контейнер: зависимости и артефакты сборки. */
+    /**
+     * Каталоги, которые не переносим в контейнер: зависимости и артефакты сборки.
+     * `.mvn` намеренно НЕ пропускается — он нужен для работы Maven Wrapper (`./mvnw`).
+     */
     private val SKIPPED_DIRS = setOf(
         ".git", "node_modules", "build", "target", ".gradle", "dist", "out",
         ".idea", "coverage", ".venv", "venv", "__pycache__", ".tox",
-        ".pytest_cache", ".mvn", "obj", ".next", ".nuxt",
+        ".pytest_cache", "obj", ".next", ".nuxt",
     )
 
     private const val MODE_EXECUTABLE = 493 // 0755
     private const val MODE_REGULAR = 420 // 0644
 
-    /**
-     * Копирует проект в временный каталог и подкладывает файлы из [TestStackPlan.injectedFiles].
-     *
-     * @throws WorkspaceLimitException если проект больше лимитов из настроек
-     */
     fun prepareWorkspace(projectRoot: Path, plan: TestStackPlan, sandbox: SandboxProperties): Path {
         val workspace = Files.createTempDirectory("airepo-test-workspace-")
         try {
@@ -152,21 +146,51 @@ internal object Sandbox {
         }
     }
 
-    /** Распаковывает tar с защитой от path traversal. */
-    fun extractTar(tarFile: Path, targetDir: Path) {
-        Files.createDirectories(targetDir)
+    /** Распаковывает tar с защитой от path traversal, симлинков и tar-bomb. */
+    fun extractTar(
+        tarFile: Path,
+        targetDir: Path,
+        maxBytes: Long = 50L * 1024 * 1024,
+        maxFiles: Int = 500,
+    ) {
+        val root = targetDir.toAbsolutePath().normalize()
+        Files.createDirectories(root)
+        var totalFiles = 0
+        var totalBytes = 0L
+        val buffer = ByteArray(8192)
+
         TarArchiveInputStream(Files.newInputStream(tarFile)).use { input ->
             var entry = input.nextEntry
             while (entry != null) {
-                val target = targetDir.resolve(entry.name).normalize()
-                if (!target.startsWith(targetDir)) {
+                if (entry.isSymbolicLink || entry.isLink) {
+                    entry = input.nextEntry
+                    continue
+                }
+                val target = root.resolve(entry.name).normalize()
+                if (!target.startsWith(root)) {
                     throw SecurityException("Unsafe tar entry: ${entry.name}")
                 }
                 if (entry.isDirectory) {
                     Files.createDirectories(target)
-                } else {
+                } else if (entry.isFile) {
+                    totalFiles++
+                    if (totalFiles > maxFiles) {
+                        throw WorkspaceLimitException("Превышен лимит файлов в архиве покрытия ($maxFiles).")
+                    }
                     Files.createDirectories(target.parent)
-                    Files.copy(input, target, StandardCopyOption.REPLACE_EXISTING)
+                    Files.newOutputStream(target).use { out ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            totalBytes += read
+                            if (totalBytes > maxBytes) {
+                                throw WorkspaceLimitException(
+                                    "Превышен лимит размера архива покрытия (${maxBytes / (1024 * 1024)} МБ).",
+                                )
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                    }
                 }
                 entry = input.nextEntry
             }
@@ -182,11 +206,6 @@ internal object Sandbox {
         }
     }
 
-    /**
-     * Запускает процесс с ограничением по времени и объёму вывода.
-     *
-     * @param onTimeout вызывается до принудительного завершения (например, `docker kill`)
-     */
     fun runCommand(
         command: List<String>,
         workDirectory: Path? = null,
@@ -238,7 +257,6 @@ internal object Sandbox {
                             if (read < 0) break
                             synchronized(buffer) {
                                 buffer.append(chunk, 0, read)
-                                // Держим в памяти только хвост вывода.
                                 if (buffer.length > maxOutputChars * 2) {
                                     buffer.delete(0, buffer.length - maxOutputChars)
                                 }
@@ -255,8 +273,9 @@ internal object Sandbox {
         }
 
         var timedOut = false
+        val waitMillis = timeout.toMillis().coerceAtLeast(1L)
         val finished = try {
-            process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)
+            process.waitFor(waitMillis, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             false

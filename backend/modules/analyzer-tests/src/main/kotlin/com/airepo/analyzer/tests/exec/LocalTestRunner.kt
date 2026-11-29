@@ -2,6 +2,7 @@ package com.airepo.analyzer.tests.exec
 
 import com.airepo.analyzer.tests.TestsModuleProperties
 import com.airepo.analyzer.tests.coverage.CoverageParser
+import com.airepo.analyzer.tests.stack.TestStackCatalog
 import com.airepo.analyzer.tests.stack.TestStackPlan
 import org.springframework.stereotype.Component
 import java.nio.file.Files
@@ -10,14 +11,7 @@ import java.time.Duration
 import java.time.Instant
 
 /**
- * Резервный запуск тестов прямо на хосте.
- *
- * Используется только при `airepo.tests.allow-local-execution=true` и явном
- * выборе режима (или отсутствии Docker): исполнение тестов чужого репозитория
- * на хосте — это исполнение произвольного кода, поэтому по умолчанию выключено.
- *
- * Проект всё равно анализируется по копии во временном каталоге, чтобы не
- * засорять исходный репозиторий артефактами сборки.
+ * Резервный запуск тестов прямо на хосте (включается только при `allow-local-execution=true`).
  */
 @Component
 class LocalTestRunner(
@@ -41,32 +35,77 @@ class LocalTestRunner(
         return probe != null && probe.exitCode == 0
     }
 
-    override fun run(plan: TestStackPlan, projectRoot: Path): TestRunOutcome {
-        val startedAt = Instant.now()
-        var workspace: Path? = null
-        try {
-            workspace = Sandbox.prepareWorkspace(projectRoot, plan, properties.sandbox)
-            val workingDirectory = resolveWorkingDirectory(workspace, plan)
-            val environment = mapOf("CI" to "true") + plan.environment
+    override fun run(plan: TestStackPlan, projectRoot: Path): TestRunOutcome =
+        run(plan, projectRoot, timeoutBudget = null)
 
-            plan.bootstrapCommands.forEach { command ->
+    override fun run(plan: TestStackPlan, projectRoot: Path, timeoutBudget: Duration?): TestRunOutcome {
+        val startedAt = Instant.now()
+        if (timeoutBudget != null && (timeoutBudget.isZero || timeoutBudget.isNegative)) {
+            return TestRunOutcome(
+                runner = name,
+                plan = plan,
+                exitCode = null,
+                timedOut = true,
+                duration = Duration.ZERO,
+                output = "",
+                error = "превышен общий бюджет времени на выполнение тестов",
+            )
+        }
+
+        val deadline = timeoutBudget?.let { startedAt.plus(it) }
+        fun capped(configured: Duration): Duration {
+            if (deadline == null) return configured
+            val remaining = Duration.between(Instant.now(), deadline)
+            return if (remaining < configured) remaining else configured
+        }
+
+        var workspace: Path? = null
+        var cacheDir: Path? = null
+        try {
+            cacheDir = Files.createTempDirectory("airepo-local-cache-")
+            val cachePath = cacheDir.toAbsolutePath().toString()
+            Files.createDirectories(cacheDir.resolve("home"))
+
+            val localPlan = relocateCache(plan, cachePath)
+            workspace = Sandbox.prepareWorkspace(projectRoot, localPlan, properties.sandbox)
+            val workingDirectory = resolveWorkingDirectory(workspace, localPlan)
+            val environment = mapOf(
+                "CI" to "true",
+                "HOME" to "$cachePath/home",
+            ) + localPlan.environment
+
+            localPlan.bootstrapCommands.forEach { command ->
+                val stepTimeout = capped(properties.prepareTimeout)
+                if (stepTimeout.isZero || stepTimeout.isNegative) return@forEach
                 Sandbox.runCommand(
                     command = command,
                     workDirectory = workingDirectory,
                     environment = environment,
-                    timeout = properties.timeout,
+                    timeout = stepTimeout,
                     maxOutputChars = properties.sandbox.maxOutputChars,
                 )
             }
 
+            val testTimeout = capped(properties.timeout)
             val result = Sandbox.runCommand(
-                command = plan.testCommand,
+                command = localPlan.testCommand,
                 workDirectory = workingDirectory,
                 environment = environment,
-                timeout = properties.timeout,
+                timeout = testTimeout,
                 maxOutputChars = properties.sandbox.maxOutputChars,
             )
-            val coverage = coverageParser.parse(plan.coverageArtifacts, workspace)
+
+            localPlan.postTestCommands.forEach { command ->
+                Sandbox.runCommand(
+                    command = command,
+                    workDirectory = workingDirectory,
+                    environment = environment,
+                    timeout = Duration.ofMinutes(2),
+                    maxOutputChars = properties.sandbox.maxOutputChars,
+                )
+            }
+
+            val coverage = coverageParser.parse(localPlan.coverageArtifacts, workspace)
 
             return TestRunOutcome(
                 runner = name,
@@ -91,7 +130,19 @@ class LocalTestRunner(
             if (!properties.sandbox.keepWorkspace) {
                 workspace?.let { Sandbox.deleteRecursively(it) }
             }
+            cacheDir?.let { Sandbox.deleteRecursively(it) }
         }
+    }
+
+    private fun relocateCache(plan: TestStackPlan, cachePath: String): TestStackPlan {
+        fun replace(value: String): String = value.replace(TestStackCatalog.CACHE_DIR, cachePath)
+        return plan.copy(
+            bootstrapCommands = plan.bootstrapCommands.map { cmd -> cmd.map(::replace) },
+            testCommand = plan.testCommand.map(::replace),
+            postTestCommands = plan.postTestCommands.map { cmd -> cmd.map(::replace) },
+            injectedFiles = plan.injectedFiles.mapValues { (_, content) -> replace(content) },
+            environment = plan.environment.mapValues { (_, value) -> replace(value) },
+        )
     }
 
     private fun resolveWorkingDirectory(workspace: Path, plan: TestStackPlan): Path {

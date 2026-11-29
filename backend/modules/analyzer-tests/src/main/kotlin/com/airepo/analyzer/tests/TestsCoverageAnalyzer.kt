@@ -22,24 +22,11 @@ import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 import java.time.Duration
+import java.time.Instant
 import java.util.Locale
 
 /**
  * Критерий «Покрытие тестами».
- *
- * Работает в два слоя:
- *
- * 1. **Статический анализ** — находит тестовые каталоги и файлы, даже если
- *    запуск тестов недоступен (нет Docker, отключён автоматический прогон).
- * 2. **Изолированный запуск** — определяет технологический стек, поднимает
- *    контейнер с нужным фреймворком и флагами сбора покрытия, выполняет тесты
- *    и забирает отчёт (JaCoCo, Cobertura, LCOV, Go cover, Clover, SimpleCov,
- *    Istanbul).
- *
- * Итоговая оценка считается от фактического покрытия: 100 баллов при
- * достижении [TestsModuleProperties.targetCoverage], пропорционально меньше —
- * при более низком. Если покрытие собрать не удалось, используется статическая
- * оценка с ограничением сверху.
  */
 @Component
 class TestsCoverageAnalyzer @Autowired constructor(
@@ -51,18 +38,15 @@ class TestsCoverageAnalyzer @Autowired constructor(
     override val id: String = "tests"
     override val name: String = "Покрытие тестами"
 
-    /** Характерные пути тестовой директории. */
-    private val testDirCandidates = listOf(
-        "src/test", "src/test/kotlin", "src/test/java",
-        "tests", "test", "__tests__", "spec", "src/__tests__",
-    )
+    private data class StaticTestScan(val hasTestDir: Boolean, val testFiles: Int)
 
     override fun analyze(context: AnalysisContext): CriterionResult {
         val root = context.rootDir
         val findings = mutableListOf<Finding>()
 
-        val hasTestDir = testDirCandidates.any { Files.isDirectory(root.resolve(it)) }
-        val testFiles = countTestFiles(root)
+        val scan = scanStaticTests(root)
+        val hasTestDir = scan.hasTestDir
+        val testFiles = scan.testFiles
         val staticScore = staticScore(hasTestDir, testFiles)
 
         if (!hasTestDir && testFiles == 0) {
@@ -85,7 +69,19 @@ class TestsCoverageAnalyzer @Autowired constructor(
         val runner = selectRunner()
         val outcomes = mutableListOf<TestRunOutcome>()
         if (properties.enabled && plans.isNotEmpty() && runner != null) {
-            plans.forEach { plan -> outcomes += runSafely(runner, plan, root) }
+            val deadline = Instant.now().plus(properties.totalTimeout)
+            for (plan in plans) {
+                val remaining = Duration.between(Instant.now(), deadline)
+                if (remaining.isZero || remaining.isNegative) {
+                    findings += Finding(
+                        severity = Severity.WARNING,
+                        message = "Общий лимит времени (${properties.totalTimeout.toMinutes()} мин) исчерпан: " +
+                                "прогон ${plan.label} пропущен.",
+                    )
+                    break
+                }
+                outcomes += runSafely(runner, plan, root, remaining)
+            }
         }
 
         val coverage = outcomes.mapNotNull { it.coverage }.reduceOrNull { acc, report -> acc + report }
@@ -124,18 +120,24 @@ class TestsCoverageAnalyzer @Autowired constructor(
         }
     }
 
-    private fun runSafely(runner: TestRunner, plan: TestStackPlan, root: Path): TestRunOutcome =
-        runCatching { runner.run(plan, root) }.getOrElse { error ->
-            TestRunOutcome(
-                runner = runner.name,
-                plan = plan,
-                exitCode = null,
-                timedOut = false,
-                duration = Duration.ZERO,
-                output = "",
-                error = "${error.javaClass.simpleName}: ${error.message}",
-            )
-        }
+    private fun runSafely(
+        runner: TestRunner,
+        plan: TestStackPlan,
+        root: Path,
+        remainingBudget: Duration,
+    ): TestRunOutcome = runCatching {
+        runner.run(plan, root, remainingBudget)
+    }.getOrElse { error ->
+        TestRunOutcome(
+            runner = runner.name,
+            plan = plan,
+            exitCode = null,
+            timedOut = false,
+            duration = Duration.ZERO,
+            output = "",
+            error = "${error.javaClass.simpleName}: ${error.message}",
+        )
+    }
 
     private fun reportExecution(
         plans: List<TestStackPlan>,
@@ -182,14 +184,20 @@ class TestsCoverageAnalyzer @Autowired constructor(
                     severity = Severity.ERROR,
                     message = "Тесты не завершились за ${properties.timeout.toMinutes()} мин: $label.",
                 )
-                outcome.exitCode != 0 -> findings += Finding(
-                    severity = Severity.ERROR,
-                    message = "Тесты завершились с ошибкой (код ${outcome.exitCode}): $label.${failureTail(outcome.output)}",
-                )
+                outcome.exitCode != 0 -> {
+                    val covSuffix = outcome.coverage?.let {
+                        " Покрытие измерено: ${formatPercent(it.percent)}% (${it.covered}/${it.total})."
+                    }.orEmpty()
+                    findings += Finding(
+                        severity = Severity.ERROR,
+                        message = "Тесты завершились с ошибкой (код ${outcome.exitCode}): $label.$covSuffix" +
+                                failureTail(outcome.output),
+                    )
+                }
                 outcome.coverage != null -> findings += Finding(
                     severity = Severity.INFO,
                     message = "Покрытие ($label): ${formatPercent(outcome.coverage.percent)}% " +
-                        "(${outcome.coverage.covered}/${outcome.coverage.total}).",
+                            "(${outcome.coverage.covered}/${outcome.coverage.total}).",
                 )
                 else -> findings += Finding(
                     severity = Severity.WARNING,
@@ -213,29 +221,48 @@ class TestsCoverageAnalyzer @Autowired constructor(
             percent < properties.warningCoverage -> findings += Finding(
                 severity = Severity.ERROR,
                 message = "Покрытие ${formatPercent(percent)}% ниже минимального порога " +
-                    "${formatPercent(properties.warningCoverage)}%.",
+                        "${formatPercent(properties.warningCoverage)}%.",
             )
             percent < properties.targetCoverage -> findings += Finding(
                 severity = Severity.WARNING,
                 message = "Покрытие ${formatPercent(percent)}% ниже целевого уровня " +
-                    "${formatPercent(properties.targetCoverage)}%.",
+                        "${formatPercent(properties.targetCoverage)}%.",
             )
             else -> findings += Finding(
                 severity = Severity.INFO,
                 message = "Покрытие ${formatPercent(percent)}% соответствует целевому уровню " +
-                    "${formatPercent(properties.targetCoverage)}%.",
+                        "${formatPercent(properties.targetCoverage)}%.",
             )
+        }
+
+        // Подсвечиваем файлы с самым низким покрытием (полезно в отчёте и для будущего ИИ-агента).
+        if (percent < properties.targetCoverage && coverage.fileCoverages.isNotEmpty()) {
+            coverage.fileCoverages
+                .filter { it.total >= MIN_LINES_FOR_FILE_FINDING && it.percent < properties.targetCoverage }
+                .sortedWith(compareBy({ it.percent }, { -it.total }))
+                .take(MAX_LOW_COVERAGE_FILES)
+                .forEach { fileCov ->
+                    findings += Finding(
+                        file = fileCov.path,
+                        severity = if (fileCov.covered == 0L) Severity.WARNING else Severity.INFO,
+                        message = "Низкое покрытие файла: ${formatPercent(fileCov.percent)}% " +
+                                "(${fileCov.covered}/${fileCov.total} строк).",
+                    )
+                }
         }
     }
 
     // ---------------------------------------------------------------- scoring
 
     private fun staticScore(hasTestDir: Boolean, testFiles: Int): Double {
+        if (!hasTestDir && testFiles == 0) return 0.0
         var score = 100.0
-        // Go/Rust/PHP часто держат тесты рядом с кодом: несколько тестовых файлов
-        // без отдельного каталога — это нормально.
-        if (!hasTestDir) score -= if (testFiles >= 5) 20 else 50
-        if (testFiles == 0) score -= 50 else score -= minOf(20.0, testFiles * 2.0)
+        if (!hasTestDir) score -= if (testFiles >= 5) 20.0 else 45.0
+        score -= when {
+            testFiles == 0 -> 60.0
+            testFiles < 5 -> (5 - testFiles) * 5.0
+            else -> 0.0
+        }
         return score.coerceIn(0.0, 100.0)
     }
 
@@ -259,19 +286,28 @@ class TestsCoverageAnalyzer @Autowired constructor(
 
     // ----------------------------------------------------------------- static
 
-    private fun countTestFiles(root: Path): Int {
-        var count = 0
+    /**
+     * Одним обходом дерева находит как тестовые каталоги (в том числе в монорепозиториях
+     * и ZIP-архивах с корневой папкой), так и тестовые файлы.
+     */
+    private fun scanStaticTests(root: Path): StaticTestScan {
+        var hasTestDir = false
+        var testFiles = 0
         runCatching {
             Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    if (dir != root && dir.fileName.toString() in SKIPPED_DIRS) {
-                        return FileVisitResult.SKIP_SUBTREE
+                    if (dir != root) {
+                        val name = dir.fileName.toString()
+                        if (name in SKIPPED_DIRS) return FileVisitResult.SKIP_SUBTREE
+                        if (!hasTestDir && name.lowercase(Locale.ROOT) in TEST_DIR_NAMES) {
+                            hasTestDir = true
+                        }
                     }
                     return FileVisitResult.CONTINUE
                 }
 
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    if (attrs.isRegularFile && matchesTestFile(file.fileName.toString())) count++
+                    if (attrs.isRegularFile && matchesTestFile(file.fileName.toString())) testFiles++
                     return FileVisitResult.CONTINUE
                 }
 
@@ -279,20 +315,15 @@ class TestsCoverageAnalyzer @Autowired constructor(
                     FileVisitResult.CONTINUE
             })
         }
-        return count
+        return StaticTestScan(hasTestDir, testFiles)
     }
 
     private fun matchesTestFile(fileName: String): Boolean {
         val lower = fileName.lowercase(Locale.ROOT)
         return TEST_FILE_SUFFIXES.any { lower.endsWith(it) } ||
-            TEST_FILE_PATTERNS.any { it.matches(fileName) }
+                TEST_FILE_PATTERNS.any { it.matches(fileName) }
     }
 
-    /**
-     * Статически определяет, настроен ли в проекте инструмент покрытия.
-     * Полезно, когда автоматический запуск недоступен: отчёт объясняет,
-     * что покрытие в принципе собирается, просто измерить его не вышло.
-     */
     private fun detectCoverageTooling(root: Path): List<String> {
         val tools = linkedSetOf<String>()
 
@@ -308,7 +339,7 @@ class TestsCoverageAnalyzer @Autowired constructor(
         }
 
         val pythonConfig = read("pyproject.toml") + read("requirements.txt") +
-            read("setup.cfg") + read("tox.ini")
+                read("setup.cfg") + read("tox.ini")
         if (pythonConfig.contains("pytest-cov") || pythonConfig.contains("coverage")) tools += "pytest-cov"
 
         if (read("Gemfile").contains("simplecov", ignoreCase = true)) tools += "SimpleCov"
@@ -348,7 +379,11 @@ class TestsCoverageAnalyzer @Autowired constructor(
 
     private fun failureTail(output: String): String {
         if (output.isBlank()) return ""
-        return " Хвост вывода:\n" + Output.tail(output, FAILURE_OUTPUT_CHARS)
+        // Срезаем стандартный блок справки Maven "[ERROR] To see the full stack trace...",
+        // чтобы в хвосте остались имена упавших тестов и секция Results/Failures.
+        val cleaned = output.substringBefore("[ERROR] To see the full stack trace of the errors").trimEnd()
+        val effective = cleaned.ifBlank { output }
+        return " Хвост вывода:\n" + Output.tail(effective, FAILURE_OUTPUT_CHARS)
     }
 
     private fun notesSuffix(plan: TestStackPlan): String =
@@ -357,9 +392,13 @@ class TestsCoverageAnalyzer @Autowired constructor(
     private fun formatPercent(value: Double): String = String.format(Locale.ROOT, "%.1f", value)
 
     private companion object {
-        const val MAX_FINDINGS = 12
+        const val MAX_FINDINGS = 14
         const val MAX_RUN_FINDINGS = 6
-        const val FAILURE_OUTPUT_CHARS = 1_200
+        const val MAX_LOW_COVERAGE_FILES = 4
+        const val MIN_LINES_FOR_FILE_FINDING = 5L
+        const val FAILURE_OUTPUT_CHARS = 2_500
+
+        val TEST_DIR_NAMES = setOf("test", "tests", "__tests__", "spec", "specs")
 
         val SKIPPED_DIRS = setOf(
             "node_modules", "build", "target", ".git", ".gradle", "dist", "out",
@@ -367,7 +406,6 @@ class TestsCoverageAnalyzer @Autowired constructor(
             "coverage", ".tox", ".pytest_cache", "obj", ".next", ".nuxt",
         )
 
-        /** Dotted-имена: `user.service.test.ts`, `api.spec.rb`, `test_store.py`. */
         val TEST_FILE_SUFFIXES = listOf(
             ".test.kt", ".test.java", ".test.ts", ".test.tsx", ".test.js", ".test.jsx",
             ".test.mjs", ".test.cjs", ".test.rb", ".test.py", ".test.php",
@@ -376,7 +414,6 @@ class TestsCoverageAnalyzer @Autowired constructor(
             "_test.go", "_test.py", "_test.rb", "_spec.rb",
         )
 
-        /** CamelCase-имена тестовых классов и файлов. */
         val TEST_FILE_PATTERNS = listOf(
             Regex("""^.*(?:Test|Tests|IT)\.(?:kt|java|cs|php|scala|groovy|swift)$"""),
             Regex("""^test_.*\.py$"""),

@@ -11,19 +11,10 @@ import java.nio.file.Path
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.Semaphore
 
 /**
- * Запуск тестов в изолированном Docker-контейнере.
- *
- * Изоляция:
- * - тесты исполняются в отдельном контейнере, а не в процессе бэкенда;
- * - проект копируется во временный именованный volume, хостовая ФС не монтируется;
- * - read-only rootfs, сброшенные capabilities, `no-new-privileges`;
- * - лимиты CPU, памяти, числа PID и жёсткий таймаут;
- * - по умолчанию доступна сеть (нужна пакетным менеджерам), режим `none` —
- *   для полностью герметичного прогона.
- *
- * Docker опрашивается один раз и результат кешируется.
+ * Двухфазный изолированный запуск тестов в Docker-контейнере.
  */
 @Component
 class DockerTestRunner(
@@ -37,12 +28,23 @@ class DockerTestRunner(
     override val name: String = "docker"
     override val priority: Int = 100
 
+    private data class ProbeCache(val available: Boolean, val checkedAt: Instant)
+
     @Volatile
-    private var availability: Boolean? = null
+    private var availabilityCache: ProbeCache? = null
+
+    private val runLimiter: Semaphore by lazy {
+        Semaphore(properties.sandbox.maxConcurrentRuns.coerceAtLeast(1), true)
+    }
 
     override fun isAvailable(): Boolean {
-        availability?.let { return it }
         val sandbox = properties.sandbox
+        val ttl = Duration.ofSeconds(sandbox.dockerProbeCacheSeconds.coerceAtLeast(1L))
+        val cached = availabilityCache
+        if (cached != null && Duration.between(cached.checkedAt, Instant.now()) < ttl) {
+            return cached.available
+        }
+
         val result = runCatching {
             Sandbox.runCommand(
                 command = listOf(sandbox.dockerBinary, "version", "--format", "{{.Server.Version}}"),
@@ -55,23 +57,65 @@ class DockerTestRunner(
         if (!available) {
             log.info("Docker недоступен — контейнерный запуск тестов будет пропущен")
         }
-        availability = available
+        availabilityCache = ProbeCache(available, Instant.now())
         return available
     }
 
-    override fun run(plan: TestStackPlan, projectRoot: Path): TestRunOutcome {
+    override fun run(plan: TestStackPlan, projectRoot: Path): TestRunOutcome =
+        run(plan, projectRoot, timeoutBudget = null)
+
+    override fun run(plan: TestStackPlan, projectRoot: Path, timeoutBudget: Duration?): TestRunOutcome {
         val startedAt = Instant.now()
+        if (timeoutBudget != null && (timeoutBudget.isZero || timeoutBudget.isNegative)) {
+            return failure(plan, "превышен общий бюджет времени на выполнение тестов", startedAt, timedOut = true)
+        }
+
+        try {
+            runLimiter.acquire()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return failure(plan, "ожидание слота песочницы прервано", startedAt)
+        }
+
+        try {
+            return runInsidePermit(plan, projectRoot, startedAt, timeoutBudget)
+        } finally {
+            runLimiter.release()
+        }
+    }
+
+    private fun runInsidePermit(
+        plan: TestStackPlan,
+        projectRoot: Path,
+        startedAt: Instant,
+        timeoutBudget: Duration?,
+    ): TestRunOutcome {
         val sandbox = properties.sandbox
         val image = properties.imageFor(plan)
+        val deadline = timeoutBudget?.let { startedAt.plus(it) }
+
+        fun cappedTimeout(configured: Duration): Duration {
+            if (deadline == null) return configured
+            val remaining = Duration.between(Instant.now(), deadline)
+            return if (remaining < configured) remaining else configured
+        }
+
         val tempDir = runCatching { Files.createTempDirectory("airepo-test-docker-") }.getOrElse { error ->
             return failure(plan, "не удалось создать временный каталог: ${error.message}", startedAt)
         }
 
         val suffix = UUID.randomUUID().toString().replace("-", "").take(12)
-        val containerName = DockerCommandBuilder.resourceName("airepo-test", suffix)
         val uploadName = DockerCommandBuilder.resourceName("airepo-upload", suffix)
+        val prepareName = DockerCommandBuilder.resourceName("airepo-prep", suffix)
+        val testName = DockerCommandBuilder.resourceName("airepo-test", suffix)
         val downloadName = DockerCommandBuilder.resourceName("airepo-download", suffix)
-        val volumeName = DockerCommandBuilder.resourceName("airepo-ws", suffix)
+        val workspaceVolume = DockerCommandBuilder.resourceName("airepo-ws", suffix)
+        val sharedCache = sandbox.reuseCacheVolumes
+        val cacheVolume = if (sharedCache) {
+            DockerCommandBuilder.resourceName("airepo-cache", plan.id)
+        } else {
+            DockerCommandBuilder.resourceName("airepo-cache", suffix)
+        }
         var workspace: Path? = null
 
         try {
@@ -79,10 +123,14 @@ class DockerTestRunner(
             val workspaceTar = tempDir.resolve("workspace.tar")
             Sandbox.createTar(workspace, workspaceTar)
 
-            // 1. Копия проекта уезжает в именованный volume.
+            // 1. Копия проекта уезжает в volume + выставляются права для non-root.
+            val uploadTimeout = cappedTimeout(Duration.ofMinutes(10))
+            if (uploadTimeout.isZero || uploadTimeout.isNegative) {
+                return failure(plan, "превышен общий бюджет времени на подготовку", startedAt, timedOut = true)
+            }
             val upload = docker(
-                DockerCommandBuilder.uploadArguments(uploadName, volumeName, image, sandbox),
-                timeout = Duration.ofMinutes(10),
+                DockerCommandBuilder.uploadArguments(uploadName, workspaceVolume, cacheVolume, image, sandbox),
+                timeout = uploadTimeout,
                 inputFile = workspaceTar,
             )
             if (upload.exitCode != 0) {
@@ -94,36 +142,85 @@ class DockerTestRunner(
                 )
             }
 
-            // 2. Тестовый контейнер с лимитами ресурсов.
-            val create = docker(
-                DockerCommandBuilder.createArguments(containerName, volumeName, image, plan, sandbox),
-                timeout = Duration.ofMinutes(5),
-            )
-            if (create.exitCode != 0) {
-                return failure(plan, "docker create: ${create.output}", startedAt, timedOut = create.timedOut)
-            }
+            // 2. Двухфазная изоляция: зависимости скачиваем отдельно, сами тесты идут с --network none.
+            val separatePrepare = sandbox.isolateTestNetwork &&
+                    plan.bootstrapCommands.isNotEmpty() &&
+                    sandbox.network != "none"
 
-            val testRun = runCatching {
-                Sandbox.runCommand(
-                    command = listOf(sandbox.dockerBinary, "start", "-a", containerName),
-                    environment = dockerEnvironment(),
-                    timeout = properties.timeout,
-                    maxOutputChars = sandbox.maxOutputChars,
-                    onTimeout = { killContainer(containerName) },
+            var prepareOutput = ""
+            if (separatePrepare) {
+                val prepTimeout = cappedTimeout(properties.prepareTimeout)
+                if (prepTimeout.isZero || prepTimeout.isNegative) {
+                    return failure(plan, "превышен общий бюджет времени до установки зависимостей", startedAt, timedOut = true)
+                }
+                val createPrep = docker(
+                    DockerCommandBuilder.prepareArguments(prepareName, workspaceVolume, cacheVolume, image, plan, sandbox),
+                    timeout = Duration.ofMinutes(5),
                 )
-            }.getOrElse { error ->
-                return failure(plan, "docker start: ${error.message}", startedAt)
+                if (createPrep.exitCode != 0) {
+                    return failure(plan, "docker create (prepare): ${createPrep.output}", startedAt, createPrep.timedOut)
+                }
+                val prepRun = Sandbox.runCommand(
+                    command = listOf(sandbox.dockerBinary, "start", "-a", prepareName),
+                    environment = dockerEnvironment(),
+                    timeout = prepTimeout,
+                    maxOutputChars = sandbox.maxOutputChars,
+                    onTimeout = { killContainer(prepareName) },
+                )
+                prepareOutput = prepRun.output
+                if (prepRun.timedOut) {
+                    return failure(plan, "установка зависимостей превысила таймаут", startedAt, timedOut = true)
+                }
             }
 
-            // 3. Забираем артефакты покрытия.
-            val artifactsTar = tempDir.resolve("artifacts.tar")
-            val download = docker(
-                DockerCommandBuilder.downloadArguments(downloadName, volumeName, image, sandbox),
+            // 3. Запуск тестов в изолированном контейнере.
+            val testTimeout = cappedTimeout(properties.timeout)
+            if (testTimeout.isZero || testTimeout.isNegative) {
+                return failure(plan, "превышен общий бюджет времени до запуска тестов", startedAt, timedOut = true)
+            }
+            val createTest = docker(
+                DockerCommandBuilder.testArguments(
+                    containerName = testName,
+                    workspaceVolume = workspaceVolume,
+                    cacheVolume = cacheVolume,
+                    image = image,
+                    plan = plan,
+                    sandbox = sandbox,
+                    includeBootstrap = !separatePrepare,
+                ),
                 timeout = Duration.ofMinutes(5),
-                outputFile = artifactsTar,
-                errorFile = tempDir.resolve("download.err"),
             )
-            val coverage = readCoverage(artifactsTar, download, plan)
+            if (createTest.exitCode != 0) {
+                return failure(plan, "docker create (test): ${createTest.output}", startedAt, createTest.timedOut)
+            }
+
+            val testRun = Sandbox.runCommand(
+                command = listOf(sandbox.dockerBinary, "start", "-a", testName),
+                environment = dockerEnvironment(),
+                timeout = testTimeout,
+                maxOutputChars = sandbox.maxOutputChars,
+                onTimeout = { killContainer(testName) },
+            )
+
+            // 4. Забираем артефакты покрытия через read-only контейнер без сети.
+            val coverage = if (plan.coverageArtifacts.isNotEmpty()) {
+                val artifactsTar = tempDir.resolve("artifacts.tar")
+                val download = docker(
+                    DockerCommandBuilder.downloadArguments(downloadName, workspaceVolume, image, plan, sandbox),
+                    timeout = Duration.ofMinutes(5),
+                    outputFile = artifactsTar,
+                    errorFile = tempDir.resolve("download.err"),
+                )
+                readCoverage(artifactsTar, download, plan)
+            } else {
+                null
+            }
+
+            val combinedOutput = if (testRun.exitCode != 0 && testRun.output.length < 250 && prepareOutput.isNotBlank()) {
+                Output.tail("$prepareOutput\n--- tests ---\n${testRun.output}", sandbox.maxOutputChars)
+            } else {
+                testRun.output
+            }
 
             return TestRunOutcome(
                 runner = name,
@@ -131,15 +228,18 @@ class DockerTestRunner(
                 exitCode = testRun.exitCode,
                 timedOut = testRun.timedOut,
                 duration = Duration.between(startedAt, Instant.now()),
-                output = testRun.output,
+                output = combinedOutput,
                 coverage = coverage,
             )
         } catch (error: Exception) {
             return failure(plan, "${error.javaClass.simpleName}: ${error.message}", startedAt)
         } finally {
-            // Убираем всё, что могло остаться после падения или таймаута.
-            dockerQuietly("rm", "-f", containerName, uploadName, downloadName)
-            dockerQuietly("volume", "rm", "-f", volumeName)
+            dockerQuietly("rm", "-f", testName, prepareName, uploadName, downloadName)
+            if (sharedCache) {
+                dockerQuietly("volume", "rm", "-f", workspaceVolume)
+            } else {
+                dockerQuietly("volume", "rm", "-f", workspaceVolume, cacheVolume)
+            }
             if (!sandbox.keepWorkspace) workspace?.let { Sandbox.deleteRecursively(it) }
             Sandbox.deleteRecursively(tempDir)
         }
@@ -153,7 +253,12 @@ class DockerTestRunner(
         val extracted = runCatching { Files.createTempDirectory("airepo-test-artifacts-") }.getOrNull()
             ?: return null
         return try {
-            Sandbox.extractTar(artifactsTar, extracted)
+            Sandbox.extractTar(
+                tarFile = artifactsTar,
+                targetDir = extracted,
+                maxBytes = properties.sandbox.maxArtifactsBytes,
+                maxFiles = properties.sandbox.maxArtifactFiles,
+            )
             coverageParser.parse(plan.coverageArtifacts, extracted)
         } catch (error: Exception) {
             log.debug("Не удалось разобрать артефакты покрытия для {}", plan.id, error)

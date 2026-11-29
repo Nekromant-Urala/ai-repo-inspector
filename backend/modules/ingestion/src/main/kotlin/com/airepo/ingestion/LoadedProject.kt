@@ -1,6 +1,7 @@
 package com.airepo.ingestion
 
 import com.airepo.domain.RepositorySource
+import java.nio.file.Files
 import java.nio.file.Path
 
 /**
@@ -17,7 +18,11 @@ data class LoadedProject(
 }
 
 internal fun removeWorkspace(root: Path) {
-    java.nio.file.Files.walk(root).use { paths ->
-        paths.sorted(Comparator.reverseOrder()).forEach(java.nio.file.Files::delete)
+    if (!Files.exists(root)) return
+    Files.walk(root).use { paths ->
+        paths.sorted(Comparator.reverseOrder()).forEach { path ->
+            path.toFile().setWritable(true)
+            Files.deleteIfExists(path)
+        }
     }
 }

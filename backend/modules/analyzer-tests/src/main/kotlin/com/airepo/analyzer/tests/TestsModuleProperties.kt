@@ -8,26 +8,6 @@ import java.time.Duration
 
 /**
  * Конфигурация критерия «Покрытие тестами».
- *
- * Все значения переопределяются через `application.yml` / переменные окружения
- * (`AIREPO_TESTS_ENABLED`, `AIREPO_TESTS_MODE`, ...).
- *
- * Пример:
- * ```yaml
- * airepo:
- *   tests:
- *     enabled: true
- *     mode: AUTO              # AUTO | DOCKER | LOCAL | STATIC_ONLY
- *     timeout: 10m
- *     target-coverage: 80
- *     warning-coverage: 50
- *     sandbox:
- *       network: none         # герметичный запуск без сети
- *       memory: 2g
- *       cpus: "2.0"
- *     images:
- *       gradle: eclipse-temurin:21-jdk
- * ```
  */
 @Component
 @ConfigurationProperties(prefix = "airepo.tests")
@@ -39,16 +19,17 @@ class TestsModuleProperties {
     /** Как запускать тесты: [ExecutionMode.AUTO] — Docker, если он доступен. */
     var mode: ExecutionMode = ExecutionMode.AUTO
 
-    /**
-     * Разрешает запуск тестов на хосте (без контейнера).
-     *
-     * По умолчанию выключено: тесты чужого репозитория — это исполнение
-     * произвольного кода, поэтому локальный запуск требует явного согласия.
-     */
+    /** Разрешает запуск тестов на хосте (по умолчанию выключено). */
     var allowLocalExecution: Boolean = false
 
-    /** Максимальное время выполнения одного шага (установка зависимостей / тесты). */
+    /** Максимальное время фазы подготовки (скачивание зависимостей и инструментов покрытия). */
+    var prepareTimeout: Duration = Duration.ofMinutes(10)
+
+    /** Максимальное время выполнения одного прогона тестов. */
     var timeout: Duration = Duration.ofMinutes(10)
+
+    /** Общий бюджет времени на все стеки в рамках одной проверки репозитория. */
+    var totalTimeout: Duration = Duration.ofMinutes(20)
 
     /** Целевой процент покрытия: при его достижении критерий получает 100 баллов. */
     var targetCoverage: Double = 80.0
@@ -65,7 +46,7 @@ class TestsModuleProperties {
     /** Параметры изолированной среды выполнения. */
     var sandbox: SandboxProperties = SandboxProperties()
 
-    /** Переопределение Docker-образов по идентификатору стека (`gradle`, `node`, `python`, ...). */
+    /** Переопределение Docker-образов по идентификатору стека (`gradle`, `node`, `php`, `rust`, ...). */
     var images: MutableMap<String, String> = LinkedHashMap()
 
     /** Возвращает образ для плана с учётом переопределений из конфигурации. */
@@ -74,20 +55,14 @@ class TestsModuleProperties {
 }
 
 /**
- * Настройки контейнера, в котором выполняются тесты.
- *
- * По умолчанию включена максимально жёсткая изоляция: read-only rootfs,
- * сброшенные capabilities, лимиты CPU/памяти/PID, отдельный tmpfs для кешей
- * и таймаут выполнения. Сеть по умолчанию доступна, потому что большинству
- * пакетных менеджеров нужно скачать зависимости; для герметичных прогонов
- * установите `network: none`.
+ * Настройки изолированного контейнера.
  */
 class SandboxProperties {
 
-    /** CLI Docker (можно указать абсолютный путь или podman с docker-совместимым CLI). */
+    /** CLI Docker (или podman с docker-совместимым CLI). */
     var dockerBinary: String = "docker"
 
-    /** Значение `DOCKER_HOST`, если нужно ходить на удалённый демон. */
+    /** Значение `DOCKER_HOST`, если демон удалённый. */
     var dockerHost: String? = null
 
     /** Лимит CPU, например `2.0`. */
@@ -96,16 +71,22 @@ class SandboxProperties {
     /** Лимит памяти контейнера, например `2g`. */
     var memory: String = "2g"
 
-    /** Размер tmpfs в `/tmp` (кеши пакетных менеджеров, временные файлы). */
-    var tmpfsSize: String = "2g"
+    /** Размер RAM-backed `/tmp` (кеши пакетных менеджеров живут в отдельном volume `/cache`). */
+    var tmpfsSize: String = "256m"
 
     /** Лимит числа процессов в контейнере. */
     var pidsLimit: Int = 512
 
-    /** Сеть контейнера: `none` — полностью без сети, `bridge` — с доступом в интернет. */
+    /** Сеть фазы установки зависимостей (`bridge` или `none` для полностью герметичного прогона). */
     var network: String = "bridge"
 
-    /** Монтировать rootfs контейнера только для чтения (запись — только в `/workspace` и `/tmp`). */
+    /**
+     * Двухфазная сетевая изоляция: зависимости скачиваются в контейнере подготовки,
+     * а сами тесты выполняются в отдельном контейнере с `--network none`.
+     */
+    var isolateTestNetwork: Boolean = true
+
+    /** Монтировать rootfs контейнера только для чтения. */
     var readOnlyRootFilesystem: Boolean = true
 
     /** Сбросить все Linux capabilities (`--cap-drop ALL`). */
@@ -114,8 +95,17 @@ class SandboxProperties {
     /** Запретить повышение привилегий (`no-new-privileges`). */
     var noNewPrivileges: Boolean = true
 
-    /** Пользователь контейнера (`uid:gid`). По умолчанию — пользователь образа. */
-    var user: String? = null
+    /** Non-root пользователь контейнера (`uid:gid`). Пустое значение — пользователь образа. */
+    var user: String? = "1000:1000"
+
+    /** Максимум одновременно выполняющихся тестовых песочниц (защита от OOM при пакетных проверках). */
+    var maxConcurrentRuns: Int = 2
+
+    /**
+     * Переиспользовать кеш-volume зависимостей (`airepo-cache-<stackId>`) между прогонами.
+     * Ускоряет повторные проверки; по умолчанию выключено для полной изоляции между репозиториями.
+     */
+    var reuseCacheVolumes: Boolean = false
 
     /** Сколько символов вывода тестов сохранять в отчёте. */
     var maxOutputChars: Int = 20_000
@@ -126,9 +116,18 @@ class SandboxProperties {
     /** Максимальное число файлов в копии проекта. */
     var maxWorkspaceFiles: Int = 20_000
 
+    /** Защита от tar-bomb при извлечении артефактов покрытия из контейнера. */
+    var maxArtifactsBytes: Long = 50L * 1024 * 1024
+
+    /** Максимальное число файлов в архиве покрытия. */
+    var maxArtifactFiles: Int = 500
+
     /** Оставить временную копию проекта после запуска (для отладки). */
     var keepWorkspace: Boolean = false
 
     /** Таймаут проверки доступности Docker-демона. */
     var dockerProbeTimeoutSeconds: Long = 10
+
+    /** TTL кеша проверки доступности Docker-демона. */
+    var dockerProbeCacheSeconds: Long = 60
 }

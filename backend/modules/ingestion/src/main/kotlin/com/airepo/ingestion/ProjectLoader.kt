@@ -4,17 +4,14 @@ import com.airepo.domain.RepositorySource
 import com.airepo.domain.SourceType
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Component
+import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 
-/**
- * Загружает репозиторий на диск: либо клонирует Git-репозиторий по ссылке,
- * либо распаковывает переданный архив проекта.
- *
- * Результат — локальная директория, по которой дальше прогоняются критерии.
- */
 @Component
 class ProjectLoader(
     /** Фабрика временной рабочей директории. В проде — из конфига, в тестах — в `build/`. */
@@ -22,9 +19,8 @@ class ProjectLoader(
 ) {
     private val log = LoggerFactory.getLogger(ProjectLoader::class.java)
 
-    /**
-     * Основная точка входа: по источнику решает, клонировать или распаковывать.
-     */
+    private val cloneTimeoutSeconds = 180L
+
     fun load(source: RepositorySource, archive: ByteArray? = null): LoadedProject {
         val target = workDirProvider()
         return try {
@@ -39,30 +35,56 @@ class ProjectLoader(
     }
 
     /**
-     * Клонирует репозиторий по [source.value] (URL GitHub/GitLab).
-     * Используем `--depth 1` — для аудита не нужна полная история.
+     * Клонирует репозиторий по [source.value] с полной историей и всеми ветками,
+     * чтобы analyzer-git мог оценить дерево коммитов и вклад участников.
      */
     private fun cloneGit(source: RepositorySource, target: Path): LoadedProject {
-        val dest = target.resolve("repository")
-        val process = ProcessBuilder("git", "clone", "--depth", "1", source.value, dest.absolutePathString())
-            .redirectErrorStream(true)
-            .start()
+        val url = source.value.trim()
+        validateGitUrl(url)
 
-        val output = process.inputStream.bufferedReader().readText()
-        val exit = process.waitFor()
+        val dest = target.resolve("repository")
+        val process = ProcessBuilder(
+            "git",
+            "clone",
+            "--no-single-branch",
+            "--",
+            url,
+            dest.absolutePathString(),
+        ).apply {
+            redirectErrorStream(true)
+            environment()["GIT_TERMINAL_PROMPT"] = "0"
+        }.start()
+
+        // Читаем stdout/stderr асинхронно, чтобы процесс не завис при переполнении буфера
+        val outputFuture = CompletableFuture.supplyAsync {
+            process.inputStream.bufferedReader().use { it.readText() }
+        }
+
+        val finished = process.waitFor(cloneTimeoutSeconds, TimeUnit.SECONDS)
+        if (!finished) {
+            process.destroyForcibly()
+            throw IllegalStateException("git clone timed out after ${cloneTimeoutSeconds}s for $url")
+        }
+
+        val output = runCatching { outputFuture.get(5, TimeUnit.SECONDS) }.getOrDefault("")
+        val exit = process.exitValue()
         if (exit != 0) {
             throw IllegalStateException("git clone failed ($exit): $output")
         }
-        log.info("Cloned {} into {}", source.value, dest)
+
+        log.info("Cloned {} into {}", url, dest)
         return LoadedProject(rootDir = dest, source = source, workspace = target)
     }
 
-    /**
-     * Распаковывает ZIP-архив [source.value] в [target].
-     *
-     * TODO: добавить поддержку tar / tar.gz / rar (например, через commons-compress),
-     * сейчас — только ZIP на встроенных средствах Java.
-     */
+    private fun validateGitUrl(url: String) {
+        require(!url.startsWith("-")) { "Некорректный URL репозитория: $url" }
+        val scheme = runCatching { URI(url).scheme?.lowercase() }.getOrNull()
+        require(scheme == "http" || scheme == "https") {
+            "Поддерживаются только http/https ссылки на Git-репозиторий, получено: $url"
+        }
+    }
+
+    // extractArchive остаётся без изменений
     private fun extractArchive(source: RepositorySource, target: Path, bytes: ByteArray): LoadedProject {
         var count = 0
         var total = 0L
@@ -73,7 +95,6 @@ class ProjectLoader(
             while (entry != null) {
                 require(++count <= 10000) { "Слишком много файлов" }
                 val out = target.resolve(entry.name).normalize()
-                // защита от path traversal: файл не должен вылезать за пределы target
                 if (!out.startsWith(target)) throw SecurityException("Unsafe zip entry: ${entry.name}")
 
                 if (entry.isDirectory) {
@@ -100,5 +121,4 @@ class ProjectLoader(
     }
 }
 
-/** Небольшой хелпер, чтобы не тащить java.nio API в каждый вызов. */
 private fun Path.absolutePathString(): String = toAbsolutePath().toString()

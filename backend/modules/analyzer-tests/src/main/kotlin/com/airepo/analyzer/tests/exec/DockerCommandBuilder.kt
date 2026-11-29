@@ -1,170 +1,279 @@
 package com.airepo.analyzer.tests.exec
 
 import com.airepo.analyzer.tests.SandboxProperties
+import com.airepo.analyzer.tests.stack.TestStackCatalog
 import com.airepo.analyzer.tests.stack.TestStackPlan
 
 /**
- * Собирает команды Docker для изолированного запуска тестов.
- *
- * Схема прогона:
- * 1. `docker run` во временном volume распаковывает копию проекта;
- * 2. `docker create` + `docker start -a` выполняет тесты в контейнере с лимитами;
- * 3. `docker run` вытаскивает tar с артефактами покрытия.
- *
- * Volume используется намеренно: он не зависит от того, запущен ли бэкенд
- * в контейнере (Docker-out-of-Docker) и не даёт контейнеру доступ к хостовой ФС.
- *
- * Вынесено в отдельный объект, чтобы флаги изоляции и команды сбора покрытия
- * можно было проверить юнит-тестами без Docker.
+ * Собирает команды Docker для двухфазного изолированного запуска тестов:
+ * 1. `upload` — распаковывает копию проекта в volume `/workspace` и выставляет владельца для non-root;
+ * 2. `prepare` — устанавливает зависимости и инструменты покрытия в `/cache` (при необходимости с сетью);
+ * 3. `test` — выполняет тесты и post-test отчёты под non-root с `--network none`;
+ * 4. `download` — read-only контейнер без сети находит файлы покрытия по `-path` и отдаёт tar в stdout.
  */
 object DockerCommandBuilder {
 
-    /** Путь к tar-архиву с найденными файлами покрытия внутри контейнера. */
-    const val ARTIFACTS_TAR: String = "/workspace/.airepo-artifacts.tar"
+    private const val ARTIFACT_LIST: String = "/tmp/artifacts.list"
 
-    /** Путь к списку найденных файлов покрытия. */
-    private const val ARTIFACT_LIST: String = "/tmp/airepo/artifacts.list"
-
-    /**
-     * Аргументы `docker create` для тестового контейнера.
-     *
-     * @param containerName имя контейнера
-     * @param volumeName    именованный volume с копией проекта
-     * @param image         образ (уже с учётом переопределений)
-     */
+    /** Совместимый фасад для одноконтейнерного прогона (используется также в юнит-тестах). */
     fun createArguments(
         containerName: String,
         volumeName: String,
         image: String,
         plan: TestStackPlan,
         sandbox: SandboxProperties,
+    ): List<String> = testArguments(
+        containerName = containerName,
+        workspaceVolume = volumeName,
+        cacheVolume = "$volumeName-cache",
+        image = image,
+        plan = plan,
+        sandbox = sandbox,
+        includeBootstrap = true,
+    )
+
+    /** Аргументы контейнера загрузки исходников в volume. */
+    fun uploadArguments(
+        containerName: String,
+        workspaceVolume: String,
+        cacheVolume: String,
+        image: String,
+        sandbox: SandboxProperties,
     ): List<String> {
-        val arguments = mutableListOf("create", "--name", containerName)
-        arguments += listOf("--label", "airepo.test.sandbox=true")
-        arguments += listOf("-v", "$volumeName:/workspace")
-        arguments += listOf("-w", "/workspace")
-
-        if (sandbox.readOnlyRootFilesystem) arguments += "--read-only"
-        arguments += listOf("--tmpfs", "/tmp:rw,exec,size=${sandbox.tmpfsSize}")
-        arguments += listOf("--tmpfs", "/run:rw,size=64m")
-        if (sandbox.dropAllCapabilities) arguments += listOf("--cap-drop", "ALL")
-        if (sandbox.noNewPrivileges) arguments += listOf("--security-opt", "no-new-privileges")
-        arguments += listOf("--pids-limit", sandbox.pidsLimit.toString())
-        arguments += listOf("--memory", sandbox.memory, "--memory-swap", sandbox.memory)
-        arguments += listOf("--cpus", sandbox.cpus)
-        arguments += listOf("--network", sandbox.network)
-        arguments += listOf("--ulimit", "nofile=4096:4096")
-        arguments += listOf("--stop-timeout", "5")
-        arguments += listOf("--init")
-
-        sandbox.user?.takeIf { it.isNotBlank() }?.let { user ->
-            arguments += listOf("--user", user)
-        }
-        environment(plan).forEach { (key, value) ->
-            arguments += listOf("-e", "$key=$value")
+        val nonRootUser = sandbox.user?.takeIf { it.isNotBlank() }
+        val cacheDir = TestStackCatalog.CACHE_DIR
+        val script = buildString {
+            append("mkdir -p /workspace ")
+            append(Shell.quote("$cacheDir/home"))
+            append(" && tar -xf - -C /workspace")
+            if (nonRootUser != null) {
+                val quotedUser = Shell.quote(nonRootUser)
+                append(" && chown -R $quotedUser /workspace")
+                // Сначала создаём маркер, пока каталог принадлежит root, и только потом меняем владельца.
+                append(
+                    " && if [ ! -f $cacheDir/.airepo-owned ]; then " +
+                            "touch $cacheDir/.airepo-owned && chown -R $quotedUser $cacheDir; " +
+                            "else chown $quotedUser $cacheDir $cacheDir/home; " +
+                            "fi",
+                )
+            }
         }
 
-        arguments += listOf("--entrypoint", "sh", image, "-c", script(plan))
-        return arguments
+        return helperBase(
+            containerName = containerName,
+            workspaceMount = "$workspaceVolume:/workspace",
+            cacheMount = "$cacheVolume:$cacheDir",
+            sandbox = sandbox,
+            // DAC_OVERRIDE нужен только в upload-контейнере (на случай переиспользуемого кеш-volume).
+            extraCaps = if (nonRootUser != null) listOf("CHOWN", "FOWNER", "DAC_OVERRIDE") else emptyList(),
+        ) + listOf(
+            "-i",
+            "--user", "0:0",
+            "--entrypoint", "sh",
+            image, "-c", script,
+        )
     }
 
-    /** Аргументы контейнера, который распаковывает tar с копией проекта в volume. */
+    /** Совместимая перегрузка `uploadArguments` с одним volume. */
     fun uploadArguments(
         containerName: String,
         volumeName: String,
         image: String,
         sandbox: SandboxProperties,
-    ): List<String> = helperBase(containerName, volumeName, sandbox) + listOf(
-        "-i",
-        "--entrypoint", "sh",
-        image, "-c",
-        "tar -xf - -C /workspace",
+    ): List<String> = uploadArguments(containerName, volumeName, "$volumeName-cache", image, sandbox)
+
+    /** Контейнер фазы 1: скачивание зависимостей и инструментов покрытия. */
+    fun prepareArguments(
+        containerName: String,
+        workspaceVolume: String,
+        cacheVolume: String,
+        image: String,
+        plan: TestStackPlan,
+        sandbox: SandboxProperties,
+    ): List<String> = executionArguments(
+        containerName = containerName,
+        workspaceVolume = workspaceVolume,
+        cacheVolume = cacheVolume,
+        image = image,
+        plan = plan,
+        sandbox = sandbox,
+        network = sandbox.network,
+        shellScript = prepareScript(plan),
     )
 
-    /** Аргументы контейнера, который отдаёт tar с артефактами покрытия в stdout. */
-    fun downloadArguments(
+    /** Контейнер фазы 2: выполнение тестов (при `isolateTestNetwork=true` и отдельной подготовке — без сети). */
+    fun testArguments(
         containerName: String,
-        volumeName: String,
+        workspaceVolume: String,
+        cacheVolume: String,
         image: String,
+        plan: TestStackPlan,
         sandbox: SandboxProperties,
-    ): List<String> = helperBase(containerName, volumeName, sandbox) + listOf(
-        "--entrypoint", "sh",
-        image, "-c",
-        "if [ -f $ARTIFACTS_TAR ]; then cat $ARTIFACTS_TAR; fi",
-    )
+        includeBootstrap: Boolean,
+    ): List<String> {
+        val network = if (sandbox.isolateTestNetwork && !includeBootstrap) "none" else sandbox.network
+        return executionArguments(
+            containerName = containerName,
+            workspaceVolume = workspaceVolume,
+            cacheVolume = cacheVolume,
+            image = image,
+            plan = plan,
+            sandbox = sandbox,
+            network = network,
+            shellScript = testScript(plan, includeBootstrap),
+        )
+    }
 
     /**
-     * Shell-скрипт, который выполняется внутри тестового контейнера.
-     *
-     * Скрипт всегда доходит до сборки артефактов, даже если тесты упали,
-     * и возвращает код завершения тестов.
+     * Read-only контейнер выгрузки артефактов покрытия.
+     * Работает под тем же non-root пользователем, что и тесты, чтобы без доп. прав читать файлы покрытия.
      */
-    fun script(plan: TestStackPlan): String = buildString {
-        appendLine("set -u")
-        appendLine("export HOME=\"/tmp/home\"")
-        appendLine("export TMPDIR=\"/tmp\"")
-        appendLine("mkdir -p \"\$HOME\" /tmp/airepo 2>/dev/null || true")
-        appendLine("cd " + Shell.quote(plan.containerWorkingDirectory) +
-            " || { echo '[airepo] project directory not found'; exit 97; }")
+    fun downloadArguments(
+        containerName: String,
+        workspaceVolume: String,
+        image: String,
+        plan: TestStackPlan,
+        sandbox: SandboxProperties,
+    ): List<String> {
+        val patterns = plan.coverageArtifacts.flatMap { it.findPathPatterns() }.distinct()
+        val script = if (patterns.isEmpty()) {
+            "true"
+        } else {
+            val expr = patterns.joinToString(" -o ") { pattern -> "-path " + Shell.quote(pattern) }
+            """
+            cd /workspace 2>/dev/null || exit 0
+            find . -type f \( $expr \) -print > $ARTIFACT_LIST 2>/dev/null || true
+            if [ -s $ARTIFACT_LIST ]; then
+                tar -cf - -T $ARTIFACT_LIST 2>/dev/null || true
+            fi
+            """.trimIndent()
+        }
 
+        return buildList {
+            addAll(
+                helperBase(
+                    containerName = containerName,
+                    workspaceMount = "$workspaceVolume:/workspace:ro",
+                    cacheMount = null,
+                    sandbox = sandbox,
+                    extraCaps = emptyList(),
+                ),
+            )
+            sandbox.user?.takeIf { it.isNotBlank() }?.let { user ->
+                addAll(listOf("--user", user))
+            }
+            addAll(listOf("--entrypoint", "sh", image, "-c", script))
+        }
+    }
+
+    /** Полный shell-скрипт для однофазного запуска. */
+    fun script(plan: TestStackPlan): String = testScript(plan, includeBootstrap = true)
+
+    fun prepareScript(plan: TestStackPlan): String = buildString {
+        appendCommonHeader(plan)
         plan.bootstrapCommands.forEach { command ->
             val joined = Shell.join(command)
-            appendLine("$joined || echo " + Shell.quote("[airepo] bootstrap step failed: $joined"))
+            appendLine("$joined || echo " + Shell.quote("[airepo] prepare step warning: $joined"))
         }
+        appendLine("exit 0")
+    }
 
+    fun testScript(plan: TestStackPlan, includeBootstrap: Boolean): String = buildString {
+        appendCommonHeader(plan)
+        if (includeBootstrap) {
+            plan.bootstrapCommands.forEach { command ->
+                val joined = Shell.join(command)
+                appendLine("$joined || echo " + Shell.quote("[airepo] bootstrap step warning: $joined"))
+            }
+        }
         appendLine(Shell.join(plan.testCommand))
         appendLine("airepo_test_status=\$?")
-        appendLine("cd /workspace 2>/dev/null || true")
+        plan.postTestCommands.forEach { command ->
+            val joined = Shell.join(command)
+            // Не засоряем stdout/хвост ошибок тестов логом генерации отчёта покрытия.
+            appendLine("($joined) >/tmp/airepo/post.log 2>&1 || true")
+        }
+        appendLine("exit \"\$airepo_test_status\"")
+    }
 
-        if (plan.coverageArtifacts.isNotEmpty()) {
-            val names = plan.coverageArtifacts.map { it.fileName }.distinct()
-            val findExpression = names.joinToString(" -o ") { name -> "-name " + Shell.quote(name) }
-            appendLine("find . -type f \\( $findExpression \\) -print > $ARTIFACT_LIST 2>/dev/null || true")
-            appendLine(
-                "if [ -s $ARTIFACT_LIST ]; then tar -cf $ARTIFACTS_TAR -T $ARTIFACT_LIST 2>/dev/null || true; fi",
-            )
+    private fun StringBuilder.appendCommonHeader(plan: TestStackPlan) {
+        appendLine("set -u")
+        appendLine("export HOME=" + Shell.quote("${TestStackCatalog.CACHE_DIR}/home"))
+        appendLine("export TMPDIR=\"/tmp\"")
+        appendLine("mkdir -p \"\$HOME\" /tmp/airepo 2>/dev/null || true")
+        appendLine(
+            "cd " + Shell.quote(plan.containerWorkingDirectory) +
+                    " || { echo '[airepo] project directory not found'; exit 97; }",
+        )
+    }
+
+    private fun executionArguments(
+        containerName: String,
+        workspaceVolume: String,
+        cacheVolume: String,
+        image: String,
+        plan: TestStackPlan,
+        sandbox: SandboxProperties,
+        network: String,
+        shellScript: String,
+    ): List<String> = buildList {
+        addAll(listOf("create", "--name", containerName))
+        addAll(listOf("--label", "airepo.test.sandbox=true"))
+        addAll(listOf("-v", "$workspaceVolume:/workspace"))
+        addAll(listOf("-v", "$cacheVolume:${TestStackCatalog.CACHE_DIR}"))
+        addAll(listOf("-w", "/workspace"))
+
+        if (sandbox.readOnlyRootFilesystem) add("--read-only")
+        addAll(listOf("--tmpfs", "/tmp:rw,exec,size=${sandbox.tmpfsSize},mode=1777"))
+        addAll(listOf("--tmpfs", "/run:rw,size=64m"))
+        if (sandbox.dropAllCapabilities) addAll(listOf("--cap-drop", "ALL"))
+        if (sandbox.noNewPrivileges) addAll(listOf("--security-opt", "no-new-privileges"))
+        addAll(listOf("--pids-limit", sandbox.pidsLimit.toString()))
+        addAll(listOf("--memory", sandbox.memory, "--memory-swap", sandbox.memory))
+        addAll(listOf("--cpus", sandbox.cpus))
+        addAll(listOf("--network", network))
+        addAll(listOf("--ipc", "none"))
+        addAll(listOf("--ulimit", "nofile=4096:4096"))
+        addAll(listOf("--stop-timeout", "5"))
+        add("--init")
+
+        sandbox.user?.takeIf { it.isNotBlank() }?.let { user ->
+            addAll(listOf("--user", user))
+        }
+        environment(plan).forEach { (key, value) ->
+            addAll(listOf("-e", "$key=$value"))
         }
 
-        appendLine("exit \"\$airepo_test_status\"")
+        addAll(listOf("--entrypoint", "sh", image, "-c", shellScript))
     }
 
     private fun helperBase(
         containerName: String,
-        volumeName: String,
+        workspaceMount: String,
+        cacheMount: String?,
         sandbox: SandboxProperties,
+        extraCaps: List<String>,
     ): List<String> = buildList {
-        add("run")
-        add("--rm")
-        add("--name")
-        add(containerName)
-        add("--label")
-        add("airepo.test.sandbox=true")
-        add("-v")
-        add("$volumeName:/workspace")
-        add("--network")
-        add("none")
+        addAll(listOf("run", "--rm", "--name", containerName))
+        addAll(listOf("--label", "airepo.test.sandbox=true"))
+        addAll(listOf("-v", workspaceMount))
+        if (cacheMount != null) addAll(listOf("-v", cacheMount))
+        addAll(listOf("--network", "none"))
         add("--read-only")
-        add("--tmpfs")
-        add("/tmp:rw,size=64m")
+        addAll(listOf("--tmpfs", "/tmp:rw,size=64m,mode=1777"))
         if (sandbox.dropAllCapabilities) {
-            add("--cap-drop")
-            add("ALL")
+            addAll(listOf("--cap-drop", "ALL"))
+            extraCaps.forEach { cap -> addAll(listOf("--cap-add", cap)) }
         }
-        if (sandbox.noNewPrivileges) {
-            add("--security-opt")
-            add("no-new-privileges")
-        }
-        add("--memory")
-        add("512m")
-        add("--pids-limit")
-        add("128")
+        if (sandbox.noNewPrivileges) addAll(listOf("--security-opt", "no-new-privileges"))
+        addAll(listOf("--memory", "512m", "--pids-limit", "128"))
     }
 
     /** Общие переменные окружения контейнера + настройки стека. */
     fun environment(plan: TestStackPlan): Map<String, String> = linkedMapOf(
-        "HOME" to "/tmp/home",
+        "HOME" to "${TestStackCatalog.CACHE_DIR}/home",
         "TMPDIR" to "/tmp",
-        "XDG_CACHE_HOME" to "/tmp/home/.cache",
+        "XDG_CACHE_HOME" to "${TestStackCatalog.CACHE_DIR}/home/.cache",
         "CI" to "true",
     ).apply { putAll(plan.environment) }
 

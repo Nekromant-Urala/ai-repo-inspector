@@ -7,13 +7,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Locale
 
-/**
- * Параметры поиска проектов внутри репозитория.
- *
- * @param maxDepth    насколько глубоко смотреть (монорепозитории)
- * @param maxProjects предохранитель от обхода гигантских деревьев
- * @param maxPlans    максимум запускаемых стеков в одной проверке
- */
 data class DetectionOptions(
     val maxDepth: Int = 3,
     val maxProjects: Int = 30,
@@ -22,13 +15,6 @@ data class DetectionOptions(
 
 /**
  * Определяет технологические стеки проекта по файлам-маркерам.
- *
- * Сканирование ограничено по глубине и пропускает каталоги зависимостей
- * и сборки (`node_modules`, `build`, `target`, ...), поэтому не уходит
- * в бесконечный обход больших репозиториев.
- *
- * Один каталог может дать несколько планов: например, в корне монорепозитория
- * одновременно лежат `package.json` и `go.mod`.
  */
 @Component
 class StackDetector {
@@ -77,11 +63,14 @@ class StackDetector {
             (gradleRoot || !hasAncestorWith(projectDir, root) { hasAny(it, "settings.gradle", "settings.gradle.kts") })
         ) {
             val hasWrapper = Files.isRegularFile(projectDir.resolve("gradlew"))
-            plans += TestStackCatalog.gradle(workingDirectory, hasWrapper)
+            val jdkMajor = detectJdkMajor(projectDir)
+            plans += TestStackCatalog.gradle(workingDirectory, hasWrapper, jdkMajor)
         }
 
         if (Files.isRegularFile(projectDir.resolve("pom.xml")) && !isMavenSubmodule(projectDir, root)) {
-            plans += TestStackCatalog.maven(workingDirectory)
+            val hasWrapper = Files.isRegularFile(projectDir.resolve("mvnw"))
+            val jdkMajor = detectJdkMajor(projectDir)
+            plans += TestStackCatalog.maven(workingDirectory, hasWrapper, jdkMajor)
         }
         if (Files.isRegularFile(projectDir.resolve("package.json")) && !isWorkspaceChild(projectDir, root)) {
             plans += nodePlan(projectDir, workingDirectory)
@@ -96,15 +85,13 @@ class StackDetector {
             plans += TestStackCatalog.dotnet(workingDirectory)
         }
         if (Files.isRegularFile(projectDir.resolve("composer.json"))) {
-            val composer = readText(projectDir.resolve("composer.json"))
-            plans += TestStackCatalog.php(
-                workingDirectory,
-                coverageCapable = composer.contains("xdebug", ignoreCase = true) ||
-                    composer.contains("pcov", ignoreCase = true),
-            )
+            plans += TestStackCatalog.php(workingDirectory)
         }
         if (Files.isRegularFile(projectDir.resolve("Gemfile"))) {
-            plans += TestStackCatalog.ruby(workingDirectory)
+            val gemfile = readText(projectDir.resolve("Gemfile"))
+            val useRspec = Files.isDirectory(projectDir.resolve("spec")) ||
+                    gemfile.contains("rspec", ignoreCase = true)
+            plans += TestStackCatalog.ruby(workingDirectory, useRspec)
         }
         if (Files.isRegularFile(projectDir.resolve("Cargo.toml")) && !isCargoWorkspaceChild(projectDir, root)) {
             plans += TestStackCatalog.rust(workingDirectory)
@@ -114,26 +101,20 @@ class StackDetector {
 
     // ---------------------------------------------------- monorepo plumbing
 
-    /**
-     * Maven-модуль, перечисленный в родительском pom.xml, собирается реактором
-     * родителя: отдельный запуск дублировал бы тесты.
-     */
     private fun isMavenSubmodule(projectDir: Path, root: Path): Boolean =
         hasAncestorWith(projectDir, root) { ancestor ->
             val pom = ancestor.resolve("pom.xml")
             Files.isRegularFile(pom) && readText(pom).contains("<module", ignoreCase = true)
         }
 
-    /** Вложенный package.json в workspace-монорепозитории тестируется корневым запуском. */
     private fun isWorkspaceChild(projectDir: Path, root: Path): Boolean =
         hasAncestorWith(projectDir, root) { ancestor ->
             val packageJson = ancestor.resolve("package.json")
             (Files.isRegularFile(packageJson) && readText(packageJson).contains("\"workspaces\"")) ||
-                Files.isRegularFile(ancestor.resolve("pnpm-workspace.yaml")) ||
-                Files.isRegularFile(ancestor.resolve("lerna.json"))
+                    Files.isRegularFile(ancestor.resolve("pnpm-workspace.yaml")) ||
+                    Files.isRegularFile(ancestor.resolve("lerna.json"))
         }
 
-    /** Проект, входящий в .sln, запускается один раз из корня решения. */
     private fun isSolutionChild(projectDir: Path, root: Path): Boolean =
         hasAncestorWith(projectDir, root) { ancestor ->
             runCatching {
@@ -143,7 +124,6 @@ class StackDetector {
             }.getOrDefault(false)
         }
 
-    /** Подпроект cargo-workspace собирается корневой командой `cargo test --workspace`. */
     private fun isCargoWorkspaceChild(projectDir: Path, root: Path): Boolean =
         hasAncestorWith(projectDir, root) { ancestor ->
             val manifest = ancestor.resolve("Cargo.toml")
@@ -158,6 +138,24 @@ class StackDetector {
             current = current.parent
         }
         return false
+    }
+
+    // ------------------------------------------------------------------- jvm
+
+    /** Определяет требуемую мажорную версию JDK (17 / 21 / 24) по конфигам сборки. */
+    private fun detectJdkMajor(projectDir: Path): Int {
+        val content = listOf("build.gradle.kts", "build.gradle", "pom.xml", ".java-version", ".sdkmanrc")
+            .joinToString("\n") { readText(projectDir.resolve(it)) }
+
+        val detected = JDK_PATTERNS.firstNotNullOfOrNull { regex ->
+            regex.find(content)?.groupValues?.get(1)?.toIntOrNull()
+        }
+        return when {
+            detected == null -> 21
+            detected <= 17 -> 17
+            detected <= 21 -> 21
+            else -> 24
+        }
     }
 
     // ------------------------------------------------------------------ node
@@ -188,14 +186,16 @@ class StackDetector {
             else -> NodeTestFramework.UNKNOWN
         }
         val coveragePlugin = when (framework) {
-            // Jest умеет собирать покрытие из коробки (istanbul внутри).
             NodeTestFramework.JEST -> true
             NodeTestFramework.VITEST ->
                 packageJson.contains("@vitest/coverage-v8") || packageJson.contains("@vitest/coverage-istanbul")
             NodeTestFramework.MOCHA -> packageJson.contains("\"nyc\"")
             NodeTestFramework.UNKNOWN -> false
         }
-        return TestStackCatalog.node(workingDirectory, packageManager, framework, coveragePlugin)
+        val isAngularKarma = framework == NodeTestFramework.UNKNOWN &&
+                (Files.isRegularFile(projectDir.resolve("angular.json")) || packageJson.contains("\"karma\""))
+
+        return TestStackCatalog.node(workingDirectory, packageManager, framework, coveragePlugin, isAngularKarma)
     }
 
     // --------------------------------------------------------------- helpers
@@ -204,7 +204,6 @@ class StackDetector {
         if (hasAny(dir, "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pytest.ini", "tox.ini", "Pipfile")) {
             return true
         }
-        // Одинокий .py-скрипт — ещё не Python-проект; ориентируемся на тесты/конфиг pytest.
         return runCatching {
             Files.list(dir).use { entries ->
                 entries.anyMatch { path ->
@@ -231,6 +230,16 @@ class StackDetector {
         runCatching { Files.readString(path) }.getOrDefault("")
 
     private companion object {
+        val JDK_PATTERNS = listOf(
+            Regex("""jvmToolchain\(\s*(\d+)\s*\)"""),
+            Regex("""JavaLanguageVersion\.of\(\s*(\d+)\s*\)"""),
+            Regex("""<java\.version>\s*(\d+)\s*</java\.version>"""),
+            Regex("""<maven\.compiler\.(?:release|source)>\s*(\d+)\s*</maven\.compiler\.(?:release|source)>"""),
+            Regex("""JavaVersion\.VERSION_(\d+)"""),
+            Regex("""(?m)^\s*java=(\d+)"""),
+            Regex("""(?m)^\s*(\d{2})\s*$"""),
+        )
+
         val MARKER_FILES = setOf(
             "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
             "pom.xml", "package.json",

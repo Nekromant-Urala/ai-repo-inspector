@@ -34,4 +34,3 @@ data class CheckResponse(
     val sourceType: SourceType,
     val sourceValue: String,
 )
-data class CustomCriterion(val name: String, val scale: String, val description: String)

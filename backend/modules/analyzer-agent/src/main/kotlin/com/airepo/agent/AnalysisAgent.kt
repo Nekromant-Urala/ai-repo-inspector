@@ -11,12 +11,8 @@ import org.springframework.stereotype.Component
 /**
  * ИИ-агент: оценивает пользовательские критерии и формирует список рекомендаций.
  *
- * Для полного охвата исходники передаются чанками: каждый чанк файлов оценивается
- * отдельным запросом, затем частичные наблюдения склеиваются в одно итоговое
- * описание.
- *
- * Когда `agent.enabled=false`, все операции возвращают пустые результаты —
- * приложение работает без LLM (тесты, CI).
+ * Все кастомные критерии оцениваются пакетно за один проход по чанкам,
+ * чтобы минимизировать количество обращений к LLM.
  */
 @Component
 class AnalysisAgent(
@@ -26,17 +22,17 @@ class AnalysisAgent(
     private val parser: AgentResultParser,
 ) {
 
-    /**
-     * Оценивает пользовательские критерии. Для каждого критерия возвращается только
-     * текстовое описание результата ([CustomCriterionAssessment]).
-     */
     fun evaluateCustomCriteria(
         context: AnalysisContext,
         customCriteria: List<CustomCriterion>,
     ): List<CustomCriterionAssessment> {
         if (!props.enabled || customCriteria.isEmpty()) return emptyList()
 
-        val chunks = promptBuilder.splitIntoChunks(context.rootDir)
+        val chunks = promptBuilder.splitIntoChunks(
+            root = context.rootDir,
+            maxChunks = props.maxChunks,
+            chunkChars = props.chunkChars,
+        )
         if (chunks.isEmpty()) {
             return customCriteria.map { criterion ->
                 CustomCriterionAssessment(
@@ -46,24 +42,48 @@ class AnalysisAgent(
             }
         }
 
-        return customCriteria.map { criterion ->
-            val partials = chunks.mapIndexed { index, chunk ->
-                val (system, user) = promptBuilder.evaluateChunkPrompt(
-                    criterion = criterion,
-                    chunkIndex = index + 1,
-                    chunkCount = chunks.size,
-                    chunk = chunk,
+        // Если весь проект влез в 1 чанк — оцениваем все критерии за один вызов без агрегации
+        if (chunks.size == 1) {
+            val (system, user) = promptBuilder.evaluateSingleChunkAllPrompt(customCriteria, chunks.single())
+            val raw = runCatching { client.chat(system, user) }.getOrDefault("")
+            val parsed = parser.parseBatchDescriptions(raw, customCriteria)
+            return customCriteria.map { criterion ->
+                CustomCriterionAssessment(
+                    name = criterion.name,
+                    description = parsed[criterion.name].orEmpty().ifBlank {
+                        "Не удалось получить описание от ИИ-агента по критерию «${criterion.name}»."
+                    },
                 )
-                runCatching { client.chat(system, user).trim() }.getOrDefault("")
             }
+        }
 
-            val description = if (chunks.size > 1) {
-                val (system, user) = promptBuilder.aggregatePrompt(criterion, partials.filter { it.isNotBlank() })
-                runCatching { parser.parseDescription(client.chat(system, user)) }.getOrDefault("")
-            } else {
-                parser.parseDescription(partials.firstOrNull().orEmpty())
+        // Если чанков несколько — собираем наблюдения по всем критериям за 1 запрос на чанк
+        val partialsByCriterion = customCriteria.associate { it.name to mutableListOf<String>() }
+        chunks.forEachIndexed { index, chunk ->
+            val (system, user) = promptBuilder.evaluateAllChunkPrompt(
+                criteria = customCriteria,
+                chunkIndex = index + 1,
+                chunkCount = chunks.size,
+                chunk = chunk,
+            )
+            val raw = runCatching { client.chat(system, user) }.getOrDefault("")
+            val chunkObservations = parser.parseBatchDescriptions(raw, customCriteria)
+            for (criterion in customCriteria) {
+                val note = chunkObservations[criterion.name].orEmpty()
+                if (note.isNotBlank()) {
+                    partialsByCriterion.getValue(criterion.name) += note
+                }
             }
+        }
 
+        // Финальная агрегация сразу по всем критериям за 1 запрос
+        val (aggSystem, aggUser) = promptBuilder.aggregateAllPrompt(customCriteria, partialsByCriterion)
+        val aggRaw = runCatching { client.chat(aggSystem, aggUser) }.getOrDefault("")
+        val aggregated = parser.parseBatchDescriptions(aggRaw, customCriteria)
+
+        return customCriteria.map { criterion ->
+            val fallbackFromPartials = partialsByCriterion[criterion.name].orEmpty().joinToString(" ")
+            val description = aggregated[criterion.name].orEmpty().ifBlank { fallbackFromPartials }
             CustomCriterionAssessment(
                 name = criterion.name,
                 description = description.ifBlank {
@@ -73,9 +93,6 @@ class AnalysisAgent(
         }
     }
 
-    /**
-     * Формирует список рекомендаций по исправлению (todo) на основе всех результатов.
-     */
     fun recommendFixes(
         criteria: List<CriterionResult>,
         customCriteria: List<CustomCriterion>,
@@ -89,11 +106,10 @@ class AnalysisAgent(
     }
 
     private companion object {
-        const val MAX_RECOMMENDATIONS = 10
+        const val MAX_RECOMMENDATIONS = 8
     }
 }
 
-/** Регистрирует [AgentProperties] как Spring-бин. */
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(AgentProperties::class)
 class AgentConfiguration

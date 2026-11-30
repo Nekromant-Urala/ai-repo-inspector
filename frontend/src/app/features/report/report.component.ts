@@ -6,12 +6,11 @@ import { catchError, of, startWith, switchMap } from 'rxjs';
 import { CheckApiService } from '../../core/check-api.service';
 import { CheckFlowService } from '../../core/check-flow.service';
 import { Finding, parseCheckId, repositoryUrlError, Severity } from '../../core/check.models';
-import { CheckStatusComponent } from '../waiting/check-status.component';
 
 @Component({
   selector: 'app-report',
   standalone: true,
-  imports: [DecimalPipe, RouterLink, CheckStatusComponent],
+  imports: [DecimalPipe, RouterLink],
   templateUrl: './report.component.html',
 })
 export class ReportComponent {

@@ -10,9 +10,6 @@ import java.net.http.HttpResponse
 /**
  * Реализация [LlmClient] поверх локального Ollama через его OpenAI-совместимый
  * эндпоинт `POST {baseUrl}/v1/chat/completions`.
- *
- * Используется встроенный `java.net.http.HttpClient`, чтобы не тянуть
- * в модуль лишние HTTP-зависимости.
  */
 @Component
 class OllamaLlmClient(
@@ -29,6 +26,8 @@ class OllamaLlmClient(
             mapOf(
                 "model" to props.model,
                 "stream" to false,
+                "temperature" to 0.2,
+                "max_tokens" to props.maxTokens,
                 "messages" to listOf(
                     mapOf("role" to "system", "content" to system),
                     mapOf("role" to "user", "content" to user),
@@ -56,13 +55,6 @@ class OllamaLlmClient(
     }
 }
 
-/**
- * Собирает полный URL OpenAI-совместимого чат-эндпоинта.
- *
- * Локальный Ollama задаётся как `http://host:11434` (без `/v1`), а внешние API —
- * уже с `/v1` (например `https://api.openai.com/v1`). Поэтому `/v1` добавляется
- * только если его ещё нет.
- */
 internal fun chatCompletionsUrl(baseUrl: String): String {
     val base = baseUrl.trimEnd('/')
     return if (base.endsWith("/v1")) "$base/chat/completions" else "$base/v1/chat/completions"

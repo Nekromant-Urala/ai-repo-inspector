@@ -61,6 +61,9 @@ airepo:
 agent:
   enabled: ${AGENT_ENABLED:false}
   base-url: ${AGENT_BASE_URL:http://localhost:11434}
-  model: ${AGENT_MODEL:qwen3:8b}
+  model: ${AGENT_MODEL:llama3.2:3b}
   api-key: ${AGENT_API_KEY:}
-  timeout: ${AGENT_TIMEOUT:120s}
+  timeout: ${AGENT_TIMEOUT:300s}
+  max-tokens: ${AGENT_MAX_TOKENS:512}
+  max-chunks: ${AGENT_MAX_CHUNKS:4}
+  chunk-chars: ${AGENT_CHUNK_CHARS:6000}

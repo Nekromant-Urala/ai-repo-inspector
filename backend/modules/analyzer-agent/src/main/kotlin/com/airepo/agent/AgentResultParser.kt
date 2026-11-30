@@ -1,13 +1,12 @@
 package com.airepo.agent
 
+import com.airepo.domain.CustomCriterion
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.springframework.stereotype.Component
 
 /**
  * Разбирает ответы LLM в нужные структуры.
- *
- * Модель может вернуть текст с markdown-обёрткой или пояснениями вокруг JSON,
- * поэтому извлечение устойчиво к лишним символам.
  */
 @Component
 class AgentResultParser {
@@ -15,8 +14,7 @@ class AgentResultParser {
     private val mapper = ObjectMapper()
 
     /**
-     * Извлекает итоговое описание. Пытается вытащить поле `description` из JSON
-     * вида `{"description": "..."}`; если JSON нет — возвращает очищенный текст.
+     * Извлекает итоговое описание для одного критерия.
      */
     fun parseDescription(raw: String): String {
         val text = stripFences(raw)
@@ -28,10 +26,30 @@ class AgentResultParser {
         }
         val regexMatch = DESCRIPTION_REGEX.find(raw)
         if (regexMatch != null) {
-            val value = regexMatch.groupValues[1]
-            return unescape(value).trim()
+            return unescape(regexMatch.groupValues[1]).trim()
         }
         return text.trim().removePrefix("\"").removeSuffix("\"")
+    }
+
+    /**
+     * Извлекает описания сразу для списка критериев из JSON вида:
+     * `{"results":[{"name":"...","description":"..."}]}` или массива `[...]`.
+     */
+    fun parseBatchDescriptions(raw: String, criteria: List<CustomCriterion>): Map<String, String> {
+        val text = stripFences(raw)
+        val jsonBlock = extractJsonBlock(text)
+        if (jsonBlock != null) {
+            val tree = runCatching { mapper.readTree(jsonBlock) }.getOrNull()
+            if (tree != null) {
+                val parsed = extractFromTree(tree, criteria)
+                if (parsed.isNotEmpty()) return parsed
+            }
+        }
+        if (criteria.size == 1) {
+            val single = parseDescription(raw)
+            if (single.isNotBlank()) return mapOf(criteria.first().name to single)
+        }
+        return emptyMap()
     }
 
     /** Разбирает массив строк (todo-список), с fallback на построчный разбор. */
@@ -48,8 +66,56 @@ class AgentResultParser {
             .filter { it.isNotEmpty() && !it.startsWith("```") }
     }
 
+    private fun extractFromTree(tree: JsonNode, criteria: List<CustomCriterion>): Map<String, String> {
+        val byNormalizedName = criteria.associateBy { it.name.trim().lowercase() }
+        val result = mutableMapOf<String, String>()
+
+        val arrayNode = when {
+            tree.isArray -> tree
+            tree.has("results") && tree["results"].isArray -> tree["results"]
+            else -> null
+        }
+
+        if (arrayNode != null) {
+            arrayNode.forEachIndexed { idx, node ->
+                val rawName = node.path("name").asText("").trim().lowercase()
+                val desc = node.path("description").asText("").trim()
+                if (desc.isNotBlank()) {
+                    val target = byNormalizedName[rawName] ?: criteria.getOrNull(idx)
+                    if (target != null) {
+                        result[target.name] = desc
+                    }
+                }
+            }
+            return result
+        }
+
+        if (tree.isObject) {
+            if (criteria.size == 1 && tree.has("description")) {
+                val desc = tree["description"].asText("").trim()
+                if (desc.isNotBlank()) return mapOf(criteria.first().name to desc)
+            }
+            for (criterion in criteria) {
+                val value = tree.path(criterion.name).asText("").trim()
+                if (value.isNotBlank()) {
+                    result[criterion.name] = value
+                }
+            }
+        }
+        return result
+    }
+
     private fun stripFences(raw: String): String =
         raw.trim().removePrefix("```json").removePrefix("```").trim().removeSuffix("```").trim()
+
+    private fun extractJsonBlock(text: String): String? {
+        val objStart = text.indexOf('{')
+        val arrStart = text.indexOf('[')
+        val start = listOf(objStart, arrStart).filter { it >= 0 }.minOrNull() ?: return null
+        val endChar = if (text[start] == '{') '}' else ']'
+        val end = text.lastIndexOf(endChar)
+        return if (end > start) text.substring(start, end + 1) else null
+    }
 
     private fun extractJsonArray(raw: String): String? {
         val start = raw.indexOf('[')

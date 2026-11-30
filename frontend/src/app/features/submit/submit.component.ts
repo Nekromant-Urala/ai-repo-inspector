@@ -2,7 +2,7 @@ import { Component, ElementRef, inject, ViewChild } from '@angular/core';
 import { FormControl, ReactiveFormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { CheckFlowService } from '../../core/check-flow.service';
-import { archiveError, CHECK_FEATURES, CustomCriterion, repositoryUrlError, SourceType } from '../../core/check.models';
+import { archiveError, CustomCriterion, repositoryUrlError, SourceType } from '../../core/check.models';
 import { CriterionDialogComponent } from '../custom-criteria/criterion-dialog.component';
 
 @Component({
@@ -13,7 +13,6 @@ import { CriterionDialogComponent } from '../custom-criteria/criterion-dialog.co
 })
 export class SubmitComponent {
   readonly flow = inject(CheckFlowService);
-  readonly features = CHECK_FEATURES;
   readonly url = new FormControl(this.flow.url, {
     nonNullable: true,
     validators: [control => repositoryUrlError(control.value) ? { repositoryUrl: true } : null],
@@ -43,7 +42,32 @@ export class SubmitComponent {
     return this.editingIndex === null ? null : this.flow.criteria()[this.editingIndex] ?? null;
   }
 
-  setSource(type: SourceType): void {
+  // НОВЫЕ ПЕРЕМЕННЫЕ ДЛЯ СПИСКА
+  selectedListFile: File | null = null;
+  listMessage = '';
+
+  // НОВЫЙ МЕТОД: просто сохраняем файл (без чтения в браузере)
+  readList(event: Event): void {
+    const file = (event.target as HTMLInputElement).files?.[0];
+    this.selectedListFile = null;
+    this.listMessage = '';
+    if (!file) return;
+
+    if (file.size > 50 * 1024 * 1024) {
+      this.listMessage = 'Файл слишком большой (макс. 50 МБ).';
+      return;
+    }
+    const name = file.name.toLowerCase();
+    if (!name.endsWith('.txt') && !name.endsWith('.zip')) {
+      this.listMessage = 'Выберите файл TXT или ZIP.';
+      return;
+    }
+
+    this.selectedListFile = file;
+    this.listMessage = `Выбран файл: ${file.name}`;
+  }
+
+  setSource(type: SourceType | 'LIST'): void {
     if (this.flow.busy()) return;
     this.flow.sourceType = type;
     this.flow.error.set('');
@@ -103,8 +127,21 @@ export class SubmitComponent {
     this.addCriterionButton?.nativeElement.focus();
   }
 
+  // ОБНОВЛЕННЫЙ МЕТОД submit
   submit(): void {
     if (this.flow.busy()) return;
+    
+    // Для списка ссылок вызываем новый метод
+    if (this.flow.sourceType === 'LIST') {
+      if (!this.selectedListFile) {
+        this.listMessage = 'Выберите файл со списком ссылок.';
+        return;
+      }
+      void this.flow.submitBatch(this.selectedListFile); 
+      return; 
+    }
+
+    // Для одиночных проверок оставляем старую логику
     this.submitted = true;
     this.url.markAsTouched();
     this.flow.url = this.url.value;

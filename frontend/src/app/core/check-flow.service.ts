@@ -4,9 +4,17 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
 import { CheckApiService, checkErrorMessage } from './check-api.service';
 import {
-  AnalysisReport, archiveError, CHECK_FEATURES, CheckResponse, CheckSubmission,
+  AnalysisReport, archiveError, CheckResponse, CheckSubmission,
   CustomCriterion, repositoryUrlError, SourceType,
 } from './check.models';
+
+export interface BatchRow {
+  id: number;
+  url: string;
+  status: 'В очереди' | 'Проверяется' | 'Готово' | 'Ошибка';
+  score?: number;
+  error?: string;
+}
 
 @Injectable({ providedIn: 'root' })
 export class CheckFlowService {
@@ -19,10 +27,69 @@ export class CheckFlowService {
   readonly error = signal('');
 
   // Preserve the form across navigation without storing project data in the browser.
-  sourceType: SourceType = 'GIT_URL';
+  sourceType: SourceType | 'LIST' = 'GIT_URL';
   url = '';
   file: File | null = null;
   criteria = signal<CustomCriterion[]>([]);
+
+  readonly batchRows = signal<BatchRow[]>([]);
+  readonly batchBusy = signal(false);
+
+  // НОВЫЙ МЕТОД: отправляет файл (ZIP/TXT) на бэкенд и запускает опрос статусов
+  async submitBatch(file: File): Promise<void> {
+    if (this.batchBusy()) return;
+    this.batchBusy.set(true);
+    this.batchRows.set([]);
+    this.error.set('');
+
+    try {
+      // 1. Отправляем файл на бэкенд и получаем массив созданных задач
+      const checks = await firstValueFrom(this.api.createBatch(file, this.criteria()));
+      
+      // 2. Заполняем таблицу начальными данными (PENDING)
+      this.batchRows.set(checks.map(c => ({
+        id: c.id,
+        url: c.sourceValue,
+        status: 'В очереди'
+      })));
+
+      // 3. Запускаем опрос статусов для каждого id
+      checks.forEach(check => this.pollStatus(check.id));
+
+    } catch (error) {
+      this.error.set(checkErrorMessage(error));
+    } finally {
+      this.batchBusy.set(false);
+    }
+  }
+
+  // Вспомогательный метод для опроса статуса конкретной задачи
+  private pollStatus(id: number): void {
+    const updateRow = (patch: Partial<BatchRow>) => 
+      this.batchRows.update(rows => rows.map(r => r.id === id ? { ...r, ...patch } : r));
+
+    const interval = setInterval(async () => {
+      try {
+        const check = await firstValueFrom(this.api.status(id));
+        
+        if (check.status === 'RUNNING') {
+          updateRow({ status: 'Проверяется' });
+        } else if (check.status === 'DONE') {
+          clearInterval(interval);
+          updateRow({ status: 'Готово' });
+          // Запрашиваем отчет, чтобы взять итоговый балл
+          const report = await firstValueFrom(this.api.report(id));
+          updateRow({ score: report.overallScore });
+        } else if (check.status === 'FAILED') {
+          clearInterval(interval);
+          updateRow({ status: 'Ошибка', error: 'Анализ не удался' });
+        }
+      } catch (e) {
+        clearInterval(interval);
+        updateRow({ status: 'Ошибка', error: checkErrorMessage(e) });
+      }
+    }, 2000); // Опрос каждые 2 секунды
+  }
 
   async submit(input: CheckSubmission): Promise<void> {
     if (this.busy()) return;
@@ -31,14 +98,6 @@ export class CheckFlowService {
       ? repositoryUrlError(input.url)
       : input.file ? archiveError(input.file) : 'Выберите архив проекта.';
     if (validation) { this.error.set(validation); return; }
-    if (input.type === 'ARCHIVE' && !CHECK_FEATURES.archiveUpload) {
-      this.error.set('Архивы пока не поддерживаются. Укажите ссылку на репозиторий.');
-      return;
-    }
-    if (input.customCriteria.length && !CHECK_FEATURES.customCriteria) {
-      this.error.set('Дополнительные критерии пока не поддерживаются. Удалите их из списка, чтобы проверить проект.');
-      return;
-    }
     this.phase.set('submitting');
     this.check.set(null);
     try {
@@ -51,7 +110,6 @@ export class CheckFlowService {
       this.reports.update(reports => ({ ...reports, [report.checkId]: report }));
       this.check.set({ ...check, status: 'DONE' });
       this.phase.set('done');
-      // The waiting page opens the report. Leaving it does not redirect the user back.
     } catch (error) {
       const uncertain = !!this.check() && error instanceof HttpErrorResponse
         && [0, 502, 503, 504].includes(error.status);

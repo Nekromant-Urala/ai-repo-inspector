@@ -26,11 +26,47 @@ services:
       DB_URL: jdbc:postgresql://db:5432/airepo
       DB_USER: airepo
       DB_PASSWORD: airepo
+      AIREPO_TESTS_MODE: AUTO
+      AIREPO_TESTS_NETWORK: bridge
+      AIREPO_TESTS_ISOLATE_TEST_NETWORK: "true"
+      AIREPO_TESTS_MEMORY: 2g
+      AIREPO_TESTS_CPUS: "2.0"
+      AIREPO_TESTS_MAX_CONCURRENT_RUNS: "2"
+      AIREPO_TESTS_REUSE_CACHE: ${AIREPO_TESTS_REUSE_CACHE:-false}
+      AIREPO_TESTS_IMAGE_PHP: ${AIREPO_TESTS_IMAGE_PHP:-}
+      AIREPO_TESTS_IMAGE_RUST: ${AIREPO_TESTS_IMAGE_RUST:-}
+      # ИИ-агент (LLM). Поднимается сервис `ollama` ниже (модель скачивается сама).
+      AGENT_ENABLED: ${AGENT_ENABLED:-true}
+      AGENT_BASE_URL: ${AGENT_BASE_URL:-http://ollama:11434}
+      AGENT_MODEL: ${AGENT_MODEL:-llama3}
+      AGENT_API_KEY: ${AGENT_API_KEY:-}
     ports:
       - "8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       db:
         condition: service_healthy
+      ollama:
+        condition: service_started
+
+  # Локальная LLM (Ollama). При старте скачивает модель (один раз),
+  # затем держит сервер. Чтобы поменять модель — задайте AGENT_MODEL.
+  ollama:
+    image: ollama/ollama:latest
+    container_name: airepo-ollama
+    entrypoint: [ "/bin/sh", "-c" ]
+    command:
+      - |
+        ollama serve &
+        pid=$$!
+        until ollama list >/dev/null 2>&1; do sleep 1; done
+        ollama pull ${AGENT_MODEL:-llama3.2:3b}
+        wait $$pid
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
 
   frontend:
     build:
@@ -44,3 +80,4 @@ services:
 
 volumes:
   pgdata:
+  ollama:

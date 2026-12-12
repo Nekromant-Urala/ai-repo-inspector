@@ -52,18 +52,54 @@ class AgentResultParser {
         return emptyMap()
     }
 
-    /** Разбирает массив строк (todo-список), с fallback на построчный разбор. */
+    /** Разбирает список строк (todo-список) из массива, обёрнутого объекта или маркированного списка. */
     fun parseStrings(raw: String): List<String> {
-        val json = extractJsonArray(raw)
-        if (json != null) {
-            val parsed = runCatching { mapper.readValue(json, Array<String>::class.java) }.getOrNull()
-            if (parsed != null && parsed.isNotEmpty()) {
-                return parsed.map { it.trim() }.filter { it.isNotEmpty() }
+        if (raw.isBlank()) return emptyList()
+        val text = stripFences(raw)
+
+        val jsonBlock = extractJsonBlock(text)
+        if (jsonBlock != null) {
+            val tree = runCatching { mapper.readTree(jsonBlock) }.getOrNull()
+            if (tree != null) {
+                val parsed = extractStringList(tree)
+                if (parsed.isNotEmpty()) return parsed
             }
         }
-        return raw.lines()
-            .map { it.trim().removePrefix("-").trim().removePrefix("*").trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("```") }
+
+        return text.lines()
+            .map { line ->
+                line.trim()
+                    .removePrefix("-")
+                    .removePrefix("*")
+                    .replace(Regex("^\\d+\\.\\s*"), "")
+                    .trim()
+                    .trim('"', ',')
+            }
+            .filter {
+                it.isNotEmpty() &&
+                        !it.startsWith("```") &&
+                        it !in setOf("{", "}", "[", "]")
+            }
+            .distinct()
+    }
+
+    private fun extractStringList(tree: JsonNode): List<String> {
+        val arrayNode = when {
+            tree.isArray -> tree
+            tree.isObject -> listOf("recommendations", "todos", "todo", "items", "fixes", "results")
+                .firstNotNullOfOrNull { key -> tree[key]?.takeIf { it.isArray } }
+                ?: tree.elements().asSequence().firstOrNull { it.isArray }
+            else -> null
+        } ?: return emptyList()
+
+        return arrayNode.mapNotNull { node ->
+            when {
+                node.isTextual -> node.asText().trim().takeIf { it.isNotEmpty() }
+                node.isObject -> listOf("text", "task", "recommendation", "title", "description", "message")
+                    .firstNotNullOfOrNull { key -> node.path(key).takeIf { it.isTextual }?.asText()?.trim()?.takeIf { it.isNotEmpty() } }
+                else -> null
+            }
+        }.distinct()
     }
 
     private fun extractFromTree(tree: JsonNode, criteria: List<CustomCriterion>): Map<String, String> {
@@ -129,4 +165,51 @@ class AgentResultParser {
     private companion object {
         val DESCRIPTION_REGEX = Regex("\"description\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
     }
+
+    /**
+     * Извлекает список путей к файлам из ответа шага 1:
+     * `{"files":["src/Main.kt","README.md"]}` или `["src/Main.kt"]`.
+     */
+    fun parseSelectedFiles(raw: String): List<String> {
+        val text = stripFences(raw)
+        val jsonBlock = extractJsonBlock(text)
+        if (jsonBlock != null) {
+            val tree = runCatching { mapper.readTree(jsonBlock) }.getOrNull()
+            if (tree != null) {
+                val arrayNode = when {
+                    tree.isArray -> tree
+                    tree.has("files") && tree["files"].isArray -> tree["files"]
+                    tree.has("paths") && tree["paths"].isArray -> tree["paths"]
+                    else -> null
+                }
+                if (arrayNode != null) {
+                    return arrayNode
+                        .filter { it.isTextual }
+                        .map { normalizePathCandidate(it.asText()) }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                }
+            }
+        }
+
+        // Fallback, если модель вернула обычный маркированный список
+        return text.lines()
+            .map { line ->
+                line.trim()
+                    .removePrefix("-")
+                    .removePrefix("*")
+                    .replace(Regex("^\\d+\\.\\s*"), "")
+                    .trim()
+            }
+            .map { normalizePathCandidate(it) }
+            .filter { it.isNotBlank() && !it.startsWith("{") && !it.startsWith("}") }
+            .distinct()
+    }
+
+    private fun normalizePathCandidate(value: String): String =
+        value.trim()
+            .trim('"', '\'', '`', ',')
+            .replace("\\", "/")
+            .removePrefix("./")
+            .removePrefix("/")
 }

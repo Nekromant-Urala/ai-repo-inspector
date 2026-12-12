@@ -4,6 +4,8 @@ import com.airepo.domain.AnalysisReport
 import com.airepo.web.dto.CheckResponse
 import com.airepo.web.dto.CreateCheckRequest
 import com.airepo.web.dto.CustomCriterionDto
+import com.airepo.web.dto.LlmConfigDto
+import com.airepo.web.dto.RunCheckRequest
 import com.airepo.web.service.CheckBackgroundRunner
 import com.airepo.web.service.CheckOrchestrator
 import com.fasterxml.jackson.databind.JsonNode
@@ -19,15 +21,6 @@ import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.multipart.MultipartFile
 import org.springframework.web.server.ResponseStatusException
 
-/**
- * REST API сервиса.
- *
- * - `POST /api/checks`             — создать одну задачу проверки (вернёт id и статус PENDING)
- * - `POST /api/checks/archive`     — загрузить ZIP/TXT со списком ссылок и создать пачку задач
- * - `POST /api/checks/{id}/run`    — запустить анализ и получить отчёт (синхронно)
- * - `GET  /api/checks/{id}`        — узнать текущий статус (для страницы ожидания)
- * - `GET  /api/checks/{id}/report` — получить готовый отчёт
- */
 @RestController
 @RequestMapping("/api/checks")
 class CheckController(
@@ -45,9 +38,11 @@ class CheckController(
     fun archive(
         @RequestPart file: MultipartFile,
         @RequestPart(required = false) customCriteria: List<CustomCriterionDto>?,
+        @RequestPart(required = false) llmConfig: LlmConfigDto?,
     ): List<CheckResponse> {
+        val domainLlmConfig = orchestrator.validateAndMapLlmConfig(llmConfig)
         val results = orchestrator.archive(file, customCriteria.orEmpty())
-        results.forEach { backgroundRunner.runAsync(it.id) }
+        results.forEach { backgroundRunner.runAsync(it.id, domainLlmConfig) }
         return results
     }
 
@@ -55,8 +50,11 @@ class CheckController(
     fun report(@PathVariable id: Long): JsonNode = orchestrator.report(id)
 
     @PostMapping("/{id}/run")
-    fun run(@PathVariable id: Long): AnalysisReport =
-        orchestrator.run(id)
+    fun run(
+        @PathVariable id: Long,
+        @RequestBody(required = false) request: RunCheckRequest? = null,
+    ): AnalysisReport =
+        orchestrator.run(id, request?.llmConfig)
 
     @GetMapping("/{id}")
     fun status(@PathVariable id: Long): CheckResponse =

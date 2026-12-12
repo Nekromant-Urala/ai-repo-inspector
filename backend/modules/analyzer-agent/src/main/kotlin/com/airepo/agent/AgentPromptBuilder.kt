@@ -10,23 +10,28 @@ import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 
+data class LoadedFileContent(
+    val path: String,
+    val content: String,
+)
+
+data class SelectedFilesPayload(
+    val files: List<LoadedFileContent>,
+    val missingPaths: List<String>,
+)
+
 /**
- * Формирует компактные промпты для ИИ-агента, укладывающиеся в окно контекста модели.
+ * Формирует промпты для двухшаговой оценки кастомных критериев и рекомендаций.
  */
 @Component
 class AgentPromptBuilder {
 
     /**
-     * Разбивает файлы проекта на чанки ограниченного размера.
-     * Игнорируемые директории пропускаются при обходе дерева, крупные текстовые файлы
-     * обрезаются до [MAX_FILE_CHARS], чтобы не терять ключевые исходники.
+     * Собирает отсортированный список относительных путей текстовых файлов проекта
+     * (с пропуском служебных директорий и бинарников).
      */
-    fun splitIntoChunks(
-        root: Path,
-        maxChunks: Int = DEFAULT_MAX_CHUNKS,
-        chunkChars: Int = DEFAULT_CHUNK_CHARS,
-    ): List<String> {
-        val candidateFiles = mutableListOf<Path>()
+    fun collectProjectFiles(root: Path): List<String> {
+        val result = mutableListOf<String>()
         Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (dir != root && dir.fileName?.toString() in IGNORED_DIRS) {
@@ -36,10 +41,10 @@ class AgentPromptBuilder {
             }
 
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                if (attrs.isRegularFile && attrs.size() > 0) {
+                if (attrs.isRegularFile) {
                     val rel = root.relativize(file).toString().replace("\\", "/")
                     if (isCandidate(rel)) {
-                        candidateFiles.add(file)
+                        result.add(rel)
                     }
                 }
                 return FileVisitResult.CONTINUE
@@ -48,155 +53,195 @@ class AgentPromptBuilder {
             override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult =
                 FileVisitResult.CONTINUE
         })
-
-        val sorted = candidateFiles.sortedWith(
-            compareBy<Path> { depthOf(root, it) }
-                .thenByDescending { isPriorityFile(it.fileName?.toString().orEmpty()) }
-                .thenBy { it.toString() }
-        )
-
-        val chunks = mutableListOf<String>()
-        val current = StringBuilder()
-        for (file in sorted) {
-            if (chunks.size >= maxChunks) break
-            val rel = root.relativize(file).toString().replace("\\", "/")
-            val content = readClipped(file) ?: continue
-            val block = "=== $rel ===\n$content\n"
-            if (current.isNotEmpty() && current.length + block.length > chunkChars) {
-                chunks += current.toString()
-                current.setLength(0)
-                if (chunks.size >= maxChunks) break
-            }
-            current.append(block)
-        }
-        if (current.isNotEmpty() && chunks.size < maxChunks) {
-            chunks += current.toString()
-        }
-        return chunks
+        return result.sorted()
     }
 
-    /** Промпт для оценки всех критериев сразу, когда проект целиком поместился в 1 чанк. */
-    fun evaluateSingleChunkAllPrompt(
-        criteria: List<CustomCriterion>,
-        chunk: String,
-    ): Pair<String, String> {
-        val system = """
-            Ты — инженер-аудитор качества кода. Оцени проект по каждому пользовательскому критерию.
-            Отвечай кратко и по делу на русском языке (2–4 предложения на критерий).
-            Верни ТОЛЬКО валидный JSON вида:
-            {"results":[{"name":"точное название критерия","description":"итоговое описание проверки"}]}
-            Никакого текста вне JSON.
-        """.trimIndent()
-
-        val user = buildString {
-            appendLine("Критерии проверки:")
-            criteria.forEachIndexed { idx, c ->
-                appendLine("${idx + 1}. Название: ${c.name} | Шкала: ${c.scale} | Что проверить: ${c.description}")
+    /**
+     * Формирует текстовое представление иерархии проекта с ограничением на число записей.
+     */
+    fun formatProjectTree(files: List<String>, maxFiles: Int = DEFAULT_MAX_TREE_FILES): String {
+        if (files.isEmpty()) return "(файлы не найдены)"
+        val shown = files.take(maxFiles)
+        return buildString {
+            shown.forEach { appendLine(it) }
+            if (files.size > maxFiles) {
+                appendLine("... [показано $maxFiles из ${files.size} файлов]")
             }
-            appendLine()
-            appendLine("Исходный код проекта:")
-            appendLine(chunk)
-        }
-        return system to user
+        }.trimEnd()
     }
 
-    /** Промпт оценки всех критериев по одному чанку (этап map при нескольких чанках). */
-    fun evaluateAllChunkPrompt(
-        criteria: List<CustomCriterion>,
-        chunkIndex: Int,
-        chunkCount: Int,
-        chunk: String,
-    ): Pair<String, String> {
-        val system = """
-            Ты — инженер-аудитор качества кода. Проверь фрагмент проекта по каждому критерию.
-            Пиши кратко (1–2 предложения на критерий, только факты из этого фрагмента).
-            Верни ТОЛЬКО валидный JSON вида:
-            {"results":[{"name":"точное название критерия","description":"наблюдения по фрагменту"}]}
-            Никакого текста вне JSON.
-        """.trimIndent()
-
-        val user = buildString {
-            appendLine("Критерии проверки:")
-            criteria.forEachIndexed { idx, c ->
-                appendLine("${idx + 1}. Название: ${c.name} | Шкала: ${c.scale} | Что проверить: ${c.description}")
+    /**
+     * Ищет README в корне проекта (без учёта регистра) и возвращает его обрезанный текст.
+     */
+    fun readReadme(root: Path, maxChars: Int = DEFAULT_MAX_README_CHARS): String? {
+        val candidates = runCatching {
+            Files.list(root).use { stream ->
+                stream
+                    .filter { Files.isRegularFile(it) }
+                    .filter { it.fileName.toString().lowercase().startsWith("readme") }
+                    .sorted(compareBy<Path> {
+                        val name = it.fileName.toString().lowercase()
+                        when (name) {
+                            "readme.md" -> 0
+                            "readme.txt" -> 1
+                            "readme" -> 2
+                            else -> 3
+                        }
+                    }.thenBy { it.fileName.toString() })
+                    .toList()
             }
-            appendLine()
-            appendLine("Фрагмент $chunkIndex из $chunkCount:")
-            appendLine(chunk)
-        }
-        return system to user
+        }.getOrDefault(emptyList())
+
+        val readmeFile = candidates.firstOrNull() ?: return null
+        return readClipped(readmeFile, maxChars)
     }
 
-    /** Промпт агрегации наблюдений по всем критериям за один запрос (этап reduce). */
-    fun aggregateAllPrompt(
-        criteria: List<CustomCriterion>,
-        partialsByCriterion: Map<String, List<String>>,
-    ): Pair<String, String> {
-        val system = """
-            Ты — инженер-аудитор качества кода. Объедини наблюдения по фрагментам проекта
-            в краткое итоговое описание для каждого критерия (2–4 предложения на критерий).
-            Верни ТОЛЬКО валидный JSON вида:
-            {"results":[{"name":"точное название критерия","description":"итоговое описание"}]}
-            Никакого текста вне JSON.
-        """.trimIndent()
+    /**
+     * Безопасно вычитывает запрошенные моделью файлы с защитой от path traversal
+     * и лимитами на количество и общий объём текста.
+     */
+    fun readRequestedFiles(
+        root: Path,
+        requestedPaths: List<String>,
+        projectFiles: List<String>,
+        maxFiles: Int = DEFAULT_MAX_SELECTED_FILES,
+        maxFileChars: Int = DEFAULT_MAX_FILE_CHARS,
+        maxTotalChars: Int = DEFAULT_MAX_TOTAL_FILES_CHARS,
+    ): SelectedFilesPayload {
+        val normalizedRoot = root.toAbsolutePath().normalize()
+        val exactSet = projectFiles.toSet()
+        val lowerMap = projectFiles.associateBy { it.lowercase() }
 
-        val user = buildString {
-            criteria.forEachIndexed { idx, c ->
-                appendLine("${idx + 1}. Критерий: ${c.name} (шкала: ${c.scale}; суть: ${c.description})")
-                val notes = partialsByCriterion[c.name].orEmpty()
-                if (notes.isEmpty()) {
-                    appendLine("   Наблюдения: отсутствуют.")
-                } else {
-                    notes.forEachIndexed { nIdx, note ->
-                        appendLine("   Фрагмент ${nIdx + 1}: $note")
-                    }
-                }
+        val loaded = mutableListOf<LoadedFileContent>()
+        val missing = mutableListOf<String>()
+        val seen = mutableSetOf<String>()
+        var totalChars = 0
+
+        for (rawPath in requestedPaths) {
+            if (loaded.size >= maxFiles || totalChars >= maxTotalChars) break
+
+            val normalizedRel = rawPath.trim()
+                .replace("\\", "/")
+                .removePrefix("./")
+                .removePrefix("/")
+            if (normalizedRel.isBlank()) continue
+
+            val matchedRel = when {
+                normalizedRel in exactSet -> normalizedRel
+                normalizedRel.lowercase() in lowerMap -> lowerMap.getValue(normalizedRel.lowercase())
+                else -> normalizedRel
             }
+            if (!seen.add(matchedRel)) continue
+
+            val resolved = normalizedRoot.resolve(matchedRel).normalize()
+            if (!resolved.startsWith(normalizedRoot) || !Files.isRegularFile(resolved)) {
+                missing += normalizedRel
+                continue
+            }
+
+            val remainingBudget = (maxTotalChars - totalChars).coerceAtLeast(0)
+            if (remainingBudget == 0) break
+
+            val limit = minOf(maxFileChars, remainingBudget)
+            val content = readClipped(resolved, limit)
+            if (content == null) {
+                missing += matchedRel
+                continue
+            }
+
+            loaded += LoadedFileContent(path = matchedRel, content = content)
+            totalChars += content.length
         }
-        return system to user
+
+        return SelectedFilesPayload(files = loaded, missingPaths = missing)
     }
 
-    /** Промпт оценки одного чанка по одному критерию (оставлен для обратной совместимости). */
-    fun evaluateChunkPrompt(
+    /**
+     * Шаг 1: выбор файлов по критерию, иерархии проекта и README.
+     */
+    fun selectFilesPrompt(
         criterion: CustomCriterion,
-        chunkIndex: Int,
-        chunkCount: Int,
-        chunk: String,
+        projectTree: String,
+        readme: String?,
+        maxSelectedFiles: Int = DEFAULT_MAX_SELECTED_FILES,
     ): Pair<String, String> {
         val system = """
-            Ты — инженер-аудитор качества кода. Оцениваешь фрагмент проекта по одному
-            пользовательскому критерию. Верни краткие наблюдения по этому фрагменту (2–3 предложения).
+            Ты — инженер-аудитор качества кода.
+            Тебе передан пользовательский критерий, список файлов проекта и README (если есть).
+            Определи, какие конкретные файлы проекта нужно прочитать, чтобы точно оценить этот критерий.
+            Выбери не более $maxSelectedFiles файлов строго из переданного списка путей.
+            Если иерархии и README уже достаточно, верни пустой массив [].
+            Верни ТОЛЬКО валидный JSON вида:
+            {"files":["path/to/file1","path/to/file2"]}
+            Никакого текста вне JSON.
         """.trimIndent()
 
         val user = buildString {
-            appendLine("Критерий: ${criterion.name}")
-            appendLine("Шкала: ${criterion.scale}")
+            appendLine("Критерий проверки:")
+            appendLine("Название: ${criterion.name}")
+            appendLine("Шкала оценивания: ${criterion.scale}")
             appendLine("Что проверить: ${criterion.description}")
             appendLine()
-            appendLine("Фрагмент файлов $chunkIndex из $chunkCount:")
-            appendLine(chunk)
+            appendLine("Иерархия файлов проекта:")
+            appendLine(projectTree)
+            appendLine()
+            if (!readme.isNullOrBlank()) {
+                appendLine("Содержимое README:")
+                appendLine(readme)
+            } else {
+                appendLine("README в корне проекта отсутствует.")
+            }
         }
         return system to user
     }
 
-    /** Промпт агрегации по одному критерию (оставлен для обратной совместимости). */
-    fun aggregatePrompt(
+    /**
+     * Шаг 2: финальная оценка критерия по содержимому выбранных файлов.
+     */
+    fun evaluateWithSelectedFilesPrompt(
         criterion: CustomCriterion,
-        partials: List<String>,
+        projectTree: String,
+        readme: String?,
+        payload: SelectedFilesPayload,
     ): Pair<String, String> {
         val system = """
-            Ты — инженер-аудитор качества кода. Объедини наблюдения в единое краткое описание.
-            Верни ТОЛЬКО валидный JSON: {"description": "итоговое описание"}.
+            Ты — инженер-аудитор качества кода.
+            Оцени проект по заданному пользовательскому критерию на русском языке,
+            опираясь на переданные файлы, структуру проекта и README.
+            Дай конкретный, аргументированный вывод (3–6 предложений) с указанием просмотренных файлов
+            и явной оценкой в рамках указанной шкалы.
+            Не выдумывай факты о файлах, которых нет в контексте.
+            Верни ТОЛЬКО валидный JSON вида:
+            {"description":"итоговое описание проверки и оценка по шкале"}
+            Никакого текста вне JSON.
         """.trimIndent()
 
         val user = buildString {
-            appendLine("Критерий: ${criterion.name}")
-            appendLine("Шкала: ${criterion.scale}")
+            appendLine("Критерий проверки:")
+            appendLine("Название: ${criterion.name}")
+            appendLine("Шкала оценивания: ${criterion.scale}")
             appendLine("Что проверить: ${criterion.description}")
-            partials.forEachIndexed { index, partial ->
+            appendLine()
+            appendLine("Иерархия файлов проекта:")
+            appendLine(projectTree)
+            appendLine()
+            if (!readme.isNullOrBlank()) {
+                appendLine("README:")
+                appendLine(readme)
                 appendLine()
-                appendLine("Наблюдение ${index + 1}:")
-                appendLine(partial)
+            }
+            if (payload.files.isNotEmpty()) {
+                appendLine("Содержимое запрошенных файлов:")
+                payload.files.forEach { file ->
+                    appendLine("=== ${file.path} ===")
+                    appendLine(file.content)
+                    appendLine()
+                }
+            } else {
+                appendLine("Дополнительные файлы не запрашивались или не найдены; опирайся на иерархию и README.")
+            }
+            if (payload.missingPaths.isNotEmpty()) {
+                appendLine("Не удалось прочитать пути: ${payload.missingPaths.joinToString(", ")}")
             }
         }
         return system to user
@@ -233,13 +278,13 @@ class AgentPromptBuilder {
         return system to user
     }
 
-    private fun readClipped(file: Path): String? {
+    private fun readClipped(file: Path, maxChars: Int): String? {
         val text = runCatching { Files.readString(file) }.getOrNull() ?: return null
         if (text.contains('\u0000')) return null
-        return if (text.length <= MAX_FILE_CHARS) {
+        return if (text.length <= maxChars) {
             text
         } else {
-            text.take(MAX_FILE_CHARS) + "\n... [обрезано]"
+            text.take(maxChars) + "\n... [обрезано]"
         }
     }
 
@@ -252,19 +297,12 @@ class AgentPromptBuilder {
         return ext !in BINARY_EXTENSIONS
     }
 
-    private fun isPriorityFile(fileName: String): Boolean {
-        val lower = fileName.lowercase()
-        return lower.startsWith("readme") ||
-                lower in setOf("pom.xml", "build.gradle.kts", "build.gradle", "package.json", "dockerfile", "docker-compose.yml")
-    }
-
-    private fun depthOf(root: Path, file: Path): Int =
-        root.relativize(file).nameCount
-
     private companion object {
-        const val MAX_FILE_CHARS = 4_000
-        const val DEFAULT_CHUNK_CHARS = 6_000
-        const val DEFAULT_MAX_CHUNKS = 4
+        const val DEFAULT_MAX_TREE_FILES = 300
+        const val DEFAULT_MAX_README_CHARS = 8_000
+        const val DEFAULT_MAX_SELECTED_FILES = 10
+        const val DEFAULT_MAX_FILE_CHARS = 8_000
+        const val DEFAULT_MAX_TOTAL_FILES_CHARS = 40_000
 
         val IGNORED_DIRS = setOf(
             ".git", ".idea", ".vscode", ".mvn", ".gradle", ".venv", "venv", "__pycache__",

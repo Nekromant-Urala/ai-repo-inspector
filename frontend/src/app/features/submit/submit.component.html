@@ -1,106 +1,171 @@
 <section class="page-intro">
-  <p class="eyebrow"><span class="small-dot"></span> AI-REPO INSPECTOR</p>
-  <h1>Интеллектуальная проверка <span class="accent">проекта</span></h1>
-  <p class="intro-copy">Выберите проект или загрузите список репозиториев.<br class="desktop-break"> В отчёте будут оценки и найденные замечания.</p>
+    <p class="eyebrow"><span class="small-dot"></span> AI-REPO INSPECTOR</p>
+    <h1>Интеллектуальная проверка <span class="accent">проекта</span></h1>
+    <p class="intro-copy">Выберите проект или загрузите список репозиториев.<br class="desktop-break"> В отчёте будут оценки и найденные замечания.</p>
 </section>
 
 <div class="submit-layout">
-  <div class="form-column">
-    @if (flow.busy()) {
-      <div class="notice notice-info" role="status">
-        Проверка уже выполняется.
-        @if (flow.check(); as check) { <a [routerLink]="['/checks', check.id, 'wait']">Вернуться к проверке →</a> }
-      </div>
-    }
-    <form class="panel project-form" (submit)="$event.preventDefault(); submit()" novalidate [attr.aria-busy]="flow.busy()">
-      <div class="section-heading"><span class="section-number">01</span><h2>Проект для проверки</h2></div>
-      <p class="muted section-description">Выберите способ загрузки.</p>
-      <div class="source-switch" role="group" aria-label="Источник проекта">
-        <button type="button" [class.selected]="flow.sourceType === 'GIT_URL'" [attr.aria-pressed]="flow.sourceType === 'GIT_URL'"
-          [disabled]="flow.busy()" (click)="setSource('GIT_URL')"><span aria-hidden="true">⑂</span> Ссылка на репозиторий</button>
-        <button type="button" [class.selected]="flow.sourceType === 'ARCHIVE'" [attr.aria-pressed]="flow.sourceType === 'ARCHIVE'"
-          [disabled]="flow.busy()" (click)="setSource('ARCHIVE')"><span aria-hidden="true">▤</span> Архив проекта</button>
-        <button type="button" [class.selected]="flow.sourceType === 'LIST'" [disabled]="flow.busy()" (click)="setSource('LIST')">Список ссылок</button>
-      </div>
-
-      @if (flow.sourceType === 'GIT_URL') {
-        <label for="repository-url">Ссылка на репозиторий</label>
-        <div class="input-with-icon"><span aria-hidden="true">↗</span>
-          <input id="repository-url" type="url" [formControl]="url" (input)="rememberUrl()" [readOnly]="flow.busy()"
-            autocomplete="url" spellcheck="false" placeholder="https://github.com/owner/project"
-            [attr.aria-invalid]="!!urlError" aria-describedby="url-help url-error"></div>
-        <p id="url-help" class="field-help">Репозиторий должен быть открытым, на GitHub или GitLab.</p>
-        <p id="url-error" class="field-error" aria-live="polite">{{ urlError }}</p>
-      } @else if (flow.sourceType === 'LIST') {
-        <label for="repo-list">Список репозиториев</label>
-        <input id="repo-list" type="file" accept=".txt,.zip" [disabled]="flow.batchBusy()" (change)="readList($event)">
-        <p class="field-help">TXT (UTF-8, одна ссылка на строку) или ZIP с TXT внутри. До 20 репозиториев.</p>
-        <p role="status">{{ listMessage }}</p>
-      } @else {
-        <label for="project-archive">Архив с исходным кодом</label>
-        <div class="drop-zone" [class.dragging]="dragging" (dragover)="$event.preventDefault(); dragging = true"
-          (dragleave)="dragging = false" (drop)="onDrop($event)">
-          <span class="upload-symbol" aria-hidden="true">↑</span>
-          <p><strong>Перетащите архив сюда</strong><br><span class="muted">или выберите файл на компьютере</span></p>
-          <input #fileInput id="project-archive" type="file" class="file-input" accept=".zip"
-            [disabled]="flow.busy()" (change)="selectFile($event)" aria-describedby="archive-help archive-error">
-          <label for="project-archive" class="button button-secondary file-label">Выбрать файл</label>
-          <span id="archive-help" class="field-help">ZIP · до 50 МиБ</span>
-        </div>
-        @if (flow.file; as file) {
-          <div class="selected-file"><span class="file-name">▤ &nbsp; {{ file.name }}</span>
-            <span class="muted">{{ fileSize(file.size) }}</span>
-            <button type="button" class="icon-button" [disabled]="flow.busy()" aria-label="Убрать архив" (click)="removeFile()">×</button></div>
+    <div class="form-column">
+        @if (flow.busy()) {
+            <div class="notice notice-info" role="status">
+                Проверка уже выполняется.
+                @if (flow.check(); as check) { <a [routerLink]="['/checks', check.id, 'wait']">Вернуться к проверке →</a> }
+            </div>
         }
-        <p id="archive-error" class="field-error" aria-live="polite">{{ fileError }}</p>
-      }
+        <form class="panel project-form" (submit)="$event.preventDefault(); submit()" novalidate [attr.aria-busy]="flow.busy()">
+            <div class="section-heading"><span class="section-number">01</span><h2>Проект для проверки</h2></div>
+            <p class="muted section-description">Выберите способ загрузки.</p>
+            <div class="source-switch" role="group" aria-label="Источник проекта">
+                <button type="button" [class.selected]="flow.sourceType === 'GIT_URL'" [attr.aria-pressed]="flow.sourceType === 'GIT_URL'"
+                        [disabled]="flow.busy()" (click)="setSource('GIT_URL')"><span aria-hidden="true">⑂</span> Ссылка на репозиторий</button>
+                <button type="button" [class.selected]="flow.sourceType === 'ARCHIVE'" [attr.aria-pressed]="flow.sourceType === 'ARCHIVE'"
+                        [disabled]="flow.busy()" (click)="setSource('ARCHIVE')"><span aria-hidden="true">▤</span> Архив проекта</button>
+                <button type="button" [class.selected]="flow.sourceType === 'LIST'" [attr.aria-pressed]="flow.sourceType === 'LIST'"
+                        [disabled]="flow.busy()" (click)="setSource('LIST')">Список ссылок</button>
+            </div>
 
-      <div class="criteria-section">
-        <div class="criteria-heading"><div><h3>Дополнительные критерии <span class="optional-label">необязательно</span></h3>
-          <p class="field-help">Добавьте свои требования к проверке.</p></div>
-          <button #addCriterionButton type="button" class="button button-small button-secondary" [disabled]="flow.busy() || flow.criteria().length >= 20"
-            (click)="openCriterion($event)"><span aria-hidden="true">+</span> Добавить</button></div>
-        @for (criterion of flow.criteria(); track $index; let index = $index) {
-          <div class="custom-criterion"><div><strong>{{ criterion.name }}</strong><span class="criterion-scale">{{ criterion.scale }}</span>
-            <p>{{ criterion.description }}</p></div>
-            <div class="criterion-actions">
-              <button type="button" class="text-button" [disabled]="flow.busy()" [attr.aria-label]="'Изменить критерий ' + criterion.name"
-                (click)="openCriterion($event, index)">Изменить</button>
-              <button type="button" class="icon-button" [disabled]="flow.busy()" [attr.aria-label]="'Удалить критерий ' + criterion.name"
-                (click)="removeCriterion(index)">×</button></div></div>
-        }
-        @if (!flow.criteria().length) { <div class="empty-criteria">Можно оставить пустым.</div> }
-      </div>
+            @if (flow.sourceType === 'GIT_URL') {
+                <label for="repository-url">Ссылка на репозиторий</label>
+                <div class="input-with-icon"><span aria-hidden="true">↗</span>
+                    <input id="repository-url" type="url" [formControl]="url" (input)="rememberUrl()" [readOnly]="flow.busy()"
+                           autocomplete="url" spellcheck="false" placeholder="https://github.com/owner/project"
+                           [attr.aria-invalid]="!!urlError" aria-describedby="url-help url-error"></div>
+                <p id="url-help" class="field-help">Репозиторий должен быть открытым, на GitHub или GitLab.</p>
+                <p id="url-error" class="field-error" aria-live="polite">{{ urlError }}</p>
+            } @else if (flow.sourceType === 'LIST') {
+                <label for="repo-list">Список репозиториев</label>
+                <input id="repo-list" type="file" accept=".txt,.zip" [disabled]="flow.batchBusy()" (change)="readList($event)">
+                <p class="field-help">TXT (UTF-8, одна ссылка на строку) или ZIP с TXT внутри. До 20 репозиториев.</p>
+                <p role="status">{{ listMessage }}</p>
+            } @else {
+                <label for="project-archive">Архив с исходным кодом</label>
+                <div class="drop-zone" [class.dragging]="dragging" (dragover)="$event.preventDefault(); dragging = true"
+                     (dragleave)="dragging = false" (drop)="onDrop($event)">
+                    <span class="upload-symbol" aria-hidden="true">↑</span>
+                    <p><strong>Перетащите архив сюда</strong><br><span class="muted">или выберите файл на компьютере</span></p>
+                    <input #fileInput id="project-archive" type="file" class="file-input" accept=".zip"
+                           [disabled]="flow.busy()" (change)="selectFile($event)" aria-describedby="archive-help archive-error">
+                    <label for="project-archive" class="button button-secondary file-label">Выбрать файл</label>
+                    <span id="archive-help" class="field-help">ZIP · до 50 МиБ</span>
+                </div>
+                @if (flow.file; as file) {
+                    <div class="selected-file"><span class="file-name">▤   {{ file.name }}</span>
+                        <span class="muted">{{ fileSize(file.size) }}</span>
+                        <button type="button" class="icon-button" [disabled]="flow.busy()" aria-label="Убрать архив" (click)="removeFile()">×</button></div>
+                }
+                <p id="archive-error" class="field-error" aria-live="polite">{{ fileError }}</p>
+            }
 
-      @if (flow.error()) { <div class="notice notice-error" role="alert">{{ flow.error() }}</div> }
-      <div class="submit-actions"><button class="button button-primary submit-button" type="submit" [disabled]="flow.busy() || (flow.sourceType === 'LIST' && (!selectedListFile || flow.batchBusy()))">
-        {{ flow.phase() === 'submitting' ? 'Отправка…' : flow.sourceType === 'LIST' ? 'Проверить список' : 'Начать проверку' }} <span aria-hidden="true">→</span>
-      </button></div>
-    </form>
-    @if (flow.batchRows().length) {
-      <section class="panel batch-results"><h2>Результаты проверки списка</h2>
-        <table><thead><tr><th>Репозиторий</th><th>Статус</th><th>Итоговый балл</th><th>Отчёт</th></tr></thead>
-        <tbody>@for (row of flow.batchRows(); track row.id) {
-          <tr><td>{{ row.url }}</td><td>{{ row.status }} @if (row.error) { <p>{{ row.error }}</p> }</td>
-          <td>{{ row.score == null ? '—' : row.score.toFixed(1) }}</td><td>
-          @if (row.status === 'Готово') { <a [routerLink]="['/checks',row.id,'report']">Открыть отчёт</a> }
-          </td></tr>
-        }</tbody></table>
-      </section>
-    }
-  </div>
+            <div class="criteria-section">
+                <div class="criteria-heading"><div><h3>Дополнительные критерии <span class="optional-label">необязательно</span></h3>
+                    <p class="field-help">Добавьте свои требования к проверке — ИИ-агент оценит их по файлам проекта.</p></div>
+                    <button #addCriterionButton type="button" class="button button-small button-secondary" [disabled]="flow.busy() || flow.criteria().length >= 20"
+                            (click)="openCriterion($event)"><span aria-hidden="true">+</span> Добавить</button></div>
+                @for (criterion of flow.criteria(); track $index; let index = $index) {
+                    <div class="custom-criterion"><div><strong>{{ criterion.name }}</strong><span class="criterion-scale">{{ criterion.scale }}</span>
+                        <p>{{ criterion.description }}</p></div>
+                        <div class="criterion-actions">
+                            <button type="button" class="text-button" [disabled]="flow.busy()" [attr.aria-label]="'Изменить критерий ' + criterion.name"
+                                    (click)="openCriterion($event, index)">Изменить</button>
+                            <button type="button" class="icon-button" [disabled]="flow.busy()" [attr.aria-label]="'Удалить критерий ' + criterion.name"
+                                    (click)="removeCriterion(index)">×</button></div></div>
+                }
+                @if (!flow.criteria().length) { <div class="empty-criteria">Можно оставить пустым.</div> }
+            </div>
 
-  <aside class="modules-panel" aria-labelledby="modules-heading">
-    <div class="aside-heading"><p class="eyebrow">КРИТЕРИИ</p><span class="count-badge">Всего: 6</span></div>
-    <h2 id="modules-heading">Что входит<br> в проверку</h2>
-    <p class="muted">Оценки и замечания будут сгруппированы<br class="desktop-break"> по этим критериям.</p>
-    <ul class="module-list">@for (module of modules; track module.name) {
-      <li><span class="module-mark" aria-hidden="true">{{ module.mark }}</span><div><strong>{{ module.name }}</strong><span>{{ module.description }}</span></div></li>
-    }</ul>
-    <div class="aside-note"><span class="small-dot"></span><p>Каждый критерий оценивается<br>по шкале от 0 до 100.</p></div>
-  </aside>
+            <div class="llm-section">
+                <div class="criteria-heading">
+                    <div>
+                        <h3>Подключение к LLM <span class="optional-label">необязательно</span></h3>
+                        <p class="field-help">По умолчанию используется OpenRouter. Чтобы работать через свой аккаунт, выберите провайдера и введите ключ.</p>
+                    </div>
+                </div>
+
+                <div class="llm-grid">
+                    <div>
+                        <label for="llm-provider">Провайдер API</label>
+                        <select id="llm-provider" [formControl]="llmProvider" (change)="onProviderChange()"
+                                [attr.disabled]="flow.busy() ? '' : null">
+                            @for (item of providers; track item.value) {
+                                <option [value]="item.value">{{ item.label }}</option>
+                            }
+                        </select>
+                    </div>
+
+                    <div>
+                        <label for="llm-api-key">
+                            Пользовательский API-ключ
+                            @if (!selectedProviderOption.requiresKey) {
+                                <span class="optional-label">опционально</span>
+                            }
+                        </label>
+                        <div class="api-key-field">
+                            <input id="llm-api-key" [type]="showApiKey ? 'text' : 'password'" [formControl]="llmApiKey"
+                                   (input)="onApiKeyInput()" [readOnly]="flow.busy()" autocomplete="off" spellcheck="false"
+                                   [placeholder]="selectedProviderOption.placeholder"
+                                   [attr.aria-invalid]="!!llmKeyError" aria-describedby="llm-key-help llm-key-error">
+                            <button type="button" class="button button-small button-secondary api-key-toggle"
+                                    [disabled]="flow.busy()" (click)="showApiKey = !showApiKey">
+                                {{ showApiKey ? 'Скрыть' : 'Показать' }}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                <p id="llm-key-help" class="field-help">Ключ передаётся только на время текущей проверки и не сохраняется в базе данных.</p>
+                <p id="llm-key-error" class="field-error" aria-live="polite">{{ llmKeyError }}</p>
+            </div>
+
+            @if (flow.error()) { <div class="notice notice-error" role="alert">{{ flow.error() }}</div> }
+            <div class="submit-actions"><button class="button button-primary submit-button" type="submit" [disabled]="flow.busy() || (flow.sourceType === 'LIST' && (!selectedListFile || flow.batchBusy()))">
+                {{ flow.phase() === 'submitting' ? 'Отправка…' : flow.sourceType === 'LIST' ? 'Проверить список' : 'Начать проверку' }} <span aria-hidden="true">→</span>
+            </button></div>
+        </form>
+    </div>
+
+    <aside class="modules-panel" aria-labelledby="modules-heading">
+        <div class="aside-heading"><p class="eyebrow">КРИТЕРИИ</p><span class="count-badge">Всего: 6</span></div>
+        <h2 id="modules-heading">Что входит<br> в проверку</h2>
+        <p class="muted">Оценки и замечания будут сгруппированы<br class="desktop-break"> по этим критериям.</p>
+        <ul class="module-list">@for (module of modules; track module.name) {
+            <li><span class="module-mark" aria-hidden="true">{{ module.mark }}</span><div><strong>{{ module.name }}</strong><span>{{ module.description }}</span></div></li>
+        }</ul>
+        <div class="aside-note"><span class="small-dot"></span><p>Каждый критерий оценивается<br>по шкале от 0 до 100.</p></div>
+    </aside>
 </div>
 
+@if (flow.batchRows().length) {
+    <section class="panel batch-results" aria-labelledby="batch-results-heading">
+        <h2 id="batch-results-heading">Результаты проверки списка</h2>
+        <div class="batch-table-wrap">
+            <table>
+                <thead>
+                <tr>
+                    <th class="col-repo">Репозиторий</th>
+                    <th class="col-status">Статус</th>
+                    <th class="col-score">Итоговый балл</th>
+                    <th class="col-report">Отчёт</th>
+                </tr>
+                </thead>
+                <tbody>
+                    @for (row of flow.batchRows(); track row.id) {
+                        <tr>
+                            <td class="col-repo">{{ row.url }}</td>
+                            <td class="col-status">
+                                <span class="batch-status">{{ row.status }}</span>
+                                @if (row.error) { <p class="batch-row-error">{{ row.error }}</p> }
+                            </td>
+                            <td class="col-score">{{ row.score == null ? '—' : row.score.toFixed(1) }}</td>
+                            <td class="col-report">
+                                @if (row.status === 'Готово') { <a [routerLink]="['/checks', row.id, 'report']">Открыть отчёт</a> }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    </section>
+}
+
 @if (dialogOpen) {
-  <app-criterion-dialog [criterion]="editingCriterion" (saved)="saveCriterion($event)" (closed)="closeDialog()" />
+    <app-criterion-dialog [criterion]="editingCriterion" (saved)="saveCriterion($event)" (closed)="closeDialog()" />
 }

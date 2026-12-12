@@ -2,7 +2,15 @@ import { Component, ElementRef, inject, ViewChild } from '@angular/core';
 import { FormControl, ReactiveFormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { CheckFlowService } from '../../core/check-flow.service';
-import { archiveError, CustomCriterion, repositoryUrlError, SourceType } from '../../core/check.models';
+import {
+  archiveError,
+  CustomCriterion,
+  LLM_PROVIDERS,
+  llmConfigError,
+  LlmProvider,
+  repositoryUrlError,
+  SourceType,
+} from '../../core/check.models';
 import { CriterionDialogComponent } from '../custom-criteria/criterion-dialog.component';
 
 @Component({
@@ -13,10 +21,14 @@ import { CriterionDialogComponent } from '../custom-criteria/criterion-dialog.co
 })
 export class SubmitComponent {
   readonly flow = inject(CheckFlowService);
+  readonly providers = LLM_PROVIDERS;
   readonly url = new FormControl(this.flow.url, {
     nonNullable: true,
     validators: [control => repositoryUrlError(control.value) ? { repositoryUrl: true } : null],
   });
+  readonly llmProvider = new FormControl<LlmProvider>(this.flow.llmProvider, { nonNullable: true });
+  readonly llmApiKey = new FormControl(this.flow.llmApiKey, { nonNullable: true });
+
   @ViewChild('fileInput') fileInput?: ElementRef<HTMLInputElement>;
   @ViewChild('addCriterionButton') addCriterionButton?: ElementRef<HTMLButtonElement>;
   submitted = false;
@@ -24,7 +36,9 @@ export class SubmitComponent {
   dragging = false;
   dialogOpen = false;
   editingIndex: number | null = null;
+  showApiKey = false;
   private dialogTrigger: HTMLElement | null = null;
+
   readonly modules = [
     { mark: 'Aa', name: 'README', description: 'Документация и инструкции' },
     { mark: '</>', name: 'Качество кода', description: 'Настройки линтера и пометки в коде' },
@@ -34,19 +48,37 @@ export class SubmitComponent {
     { mark: '◇', name: 'Безопасность', description: 'Ключи и токены в коде' },
   ];
 
+  selectedListFile: File | null = null;
+  listMessage = '';
+
   get urlError(): string | null {
     return this.url.touched || this.submitted ? repositoryUrlError(this.url.value) : null;
+  }
+
+  get selectedProviderOption() {
+    return this.providers.find(p => p.value === this.llmProvider.value) ?? this.providers[0];
+  }
+
+  get llmKeyError(): string | null {
+    return this.llmApiKey.touched || this.submitted
+        ? llmConfigError(this.llmProvider.value, this.llmApiKey.value)
+        : null;
   }
 
   get editingCriterion(): CustomCriterion | null {
     return this.editingIndex === null ? null : this.flow.criteria()[this.editingIndex] ?? null;
   }
 
-  // НОВЫЕ ПЕРЕМЕННЫЕ ДЛЯ СПИСКА
-  selectedListFile: File | null = null;
-  listMessage = '';
+  onProviderChange(): void {
+    this.flow.llmProvider = this.llmProvider.value;
+    this.flow.error.set('');
+  }
 
-  // НОВЫЙ МЕТОД: просто сохраняем файл (без чтения в браузере)
+  onApiKeyInput(): void {
+    this.flow.llmApiKey = this.llmApiKey.value;
+    this.flow.error.set('');
+  }
+
   readList(event: Event): void {
     const file = (event.target as HTMLInputElement).files?.[0];
     this.selectedListFile = null;
@@ -111,8 +143,8 @@ export class SubmitComponent {
 
   saveCriterion(criterion: CustomCriterion): void {
     this.flow.criteria.update(criteria => this.editingIndex === null
-      ? [...criteria, criterion]
-      : criteria.map((item, index) => index === this.editingIndex ? criterion : item));
+        ? [...criteria, criterion]
+        : criteria.map((item, index) => index === this.editingIndex ? criterion : item));
     this.closeDialog();
   }
 
@@ -127,22 +159,27 @@ export class SubmitComponent {
     this.addCriterionButton?.nativeElement.focus();
   }
 
-  // ОБНОВЛЕННЫЙ МЕТОД submit
   submit(): void {
     if (this.flow.busy()) return;
-    
-    // Для списка ссылок вызываем новый метод
+
+    this.submitted = true;
+    this.llmApiKey.markAsTouched();
+    this.flow.llmProvider = this.llmProvider.value;
+    this.flow.llmApiKey = this.llmApiKey.value;
+
+    if (llmConfigError(this.llmProvider.value, this.llmApiKey.value)) {
+      return;
+    }
+
     if (this.flow.sourceType === 'LIST') {
       if (!this.selectedListFile) {
         this.listMessage = 'Выберите файл со списком ссылок.';
         return;
       }
-      void this.flow.submitBatch(this.selectedListFile); 
-      return; 
+      void this.flow.submitBatch(this.selectedListFile);
+      return;
     }
 
-    // Для одиночных проверок оставляем старую логику
-    this.submitted = true;
     this.url.markAsTouched();
     this.flow.url = this.url.value;
     if (this.flow.sourceType === 'GIT_URL' && this.url.invalid) return;
@@ -151,8 +188,11 @@ export class SubmitComponent {
       return;
     }
     void this.flow.submit({
-      type: this.flow.sourceType, url: this.url.value,
-      file: this.flow.file, customCriteria: this.flow.criteria(),
+      type: this.flow.sourceType,
+      url: this.url.value,
+      file: this.flow.file,
+      customCriteria: this.flow.criteria(),
+      llmConfig: this.flow.buildLlmConfig(),
     });
   }
 }

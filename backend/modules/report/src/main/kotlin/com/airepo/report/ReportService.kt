@@ -5,6 +5,7 @@ import com.airepo.analyzer.AnalysisContext
 import com.airepo.analyzer.CriterionAnalyzer
 import com.airepo.domain.AnalysisReport
 import com.airepo.domain.CustomCriterion
+import com.airepo.domain.LlmRequestConfig
 import com.airepo.ingestion.LoadedProject
 import org.springframework.stereotype.Service
 
@@ -26,6 +27,7 @@ class ReportService(
         loaded: LoadedProject,
         checkId: Long,
         customCriteria: List<CustomCriterion> = emptyList(),
+        llmConfig: LlmRequestConfig? = null,
     ): AnalysisReport {
         val context = AnalysisContext(
             rootDir = loaded.rootDir,
@@ -35,8 +37,8 @@ class ReportService(
             .sortedBy { it.id }
             .map { it.analyze(context) }
 
-        val customAssessments = agent.evaluateCustomCriteria(context, customCriteria)
-        val recommendations = agent.recommendFixes(builtIn, customCriteria)
+        val customAssessments = agent.evaluateCustomCriteria(context, customCriteria, llmConfig)
+        val recommendations = agent.recommendFixes(builtIn, customCriteria, llmConfig)
 
         return AnalysisReport(
             checkId = checkId,

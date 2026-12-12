@@ -35,11 +35,12 @@ services:
       AIREPO_TESTS_REUSE_CACHE: ${AIREPO_TESTS_REUSE_CACHE:-false}
       AIREPO_TESTS_IMAGE_PHP: ${AIREPO_TESTS_IMAGE_PHP:-}
       AIREPO_TESTS_IMAGE_RUST: ${AIREPO_TESTS_IMAGE_RUST:-}
-      # ИИ-агент (LLM). Поднимается сервис `ollama` ниже (модель скачивается сама).
+      # ИИ-агент (внешние LLM-провайдеры; по умолчанию OpenRouter)
       AGENT_ENABLED: ${AGENT_ENABLED:-true}
-      AGENT_BASE_URL: ${AGENT_BASE_URL:-http://ollama:11434}
-      AGENT_MODEL: ${AGENT_MODEL:-llama3}
+      AGENT_DEFAULT_PROVIDER: ${AGENT_DEFAULT_PROVIDER:-OPENROUTER}
       AGENT_API_KEY: ${AGENT_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-openai/gpt-4o-mini}
     ports:
       - "8080:8080"
     volumes:
@@ -47,8 +48,6 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      ollama:
-        condition: service_started
 
   # Локальная LLM (Ollama). При старте скачивает модель (один раз),
   # затем держит сервер. Чтобы поменять модель — задайте AGENT_MODEL.

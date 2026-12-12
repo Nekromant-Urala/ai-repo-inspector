@@ -1,6 +1,7 @@
 package com.airepo.web.service
 
 import com.airepo.domain.CheckStatus
+import com.airepo.domain.LlmRequestConfig
 import com.airepo.domain.RepositorySource
 import com.airepo.ingestion.ProjectLoader
 import com.airepo.report.ReportService
@@ -10,10 +11,6 @@ import org.slf4j.LoggerFactory
 import org.springframework.scheduling.annotation.Async
 import org.springframework.stereotype.Service
 
-/**
- * Сервис для фонового запуска проверок.
- * Позволяет не держать HTTP-соединение открытым, пока клонируются и анализируются репозитории.
- */
 @Service
 class CheckBackgroundRunner(
     private val checkService: ProjectCheckService,
@@ -24,7 +21,7 @@ class CheckBackgroundRunner(
     private val log = LoggerFactory.getLogger(CheckBackgroundRunner::class.java)
 
     @Async
-    fun runAsync(id: Long) {
+    fun runAsync(id: Long, llmConfig: LlmRequestConfig? = null) {
         val entity = checkService.findById(id) ?: return
         if (!checkService.start(id)) return
 
@@ -33,7 +30,12 @@ class CheckBackgroundRunner(
             val customCriteria = checkService.findCustomCriteria(id)
             val loaded = loader.load(source, entity.archive)
             val report = try {
-                reportService.analyze(loaded, checkId = id, customCriteria = customCriteria)
+                reportService.analyze(
+                    loaded = loaded,
+                    checkId = id,
+                    customCriteria = customCriteria,
+                    llmConfig = llmConfig,
+                )
             } finally {
                 loaded.close()
             }

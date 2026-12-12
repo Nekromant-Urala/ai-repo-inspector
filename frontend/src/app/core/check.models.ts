@@ -1,6 +1,47 @@
 export type SourceType = 'GIT_URL' | 'ARCHIVE';
 export type CheckStatus = 'PENDING' | 'RUNNING' | 'DONE' | 'FAILED';
 export type Severity = 'ERROR' | 'WARNING' | 'INFO';
+export type LlmProvider = 'OPENROUTER' | 'OPENAI' | 'DEEPSEEK' | 'GEMINI';
+
+export interface LlmConfig {
+  provider?: LlmProvider;
+  apiKey?: string;
+  model?: string;
+}
+
+export interface LlmProviderOption {
+  value: LlmProvider;
+  label: string;
+  requiresKey: boolean;
+  placeholder: string;
+}
+
+export const LLM_PROVIDERS: readonly LlmProviderOption[] = [
+  {
+    value: 'OPENROUTER',
+    label: 'OpenRouter (по умолчанию)',
+    requiresKey: false,
+    placeholder: 'Оставьте пустым для серверного ключа или введите sk-or-v1-...',
+  },
+  {
+    value: 'OPENAI',
+    label: 'OpenAI',
+    requiresKey: true,
+    placeholder: 'sk-...',
+  },
+  {
+    value: 'DEEPSEEK',
+    label: 'DeepSeek',
+    requiresKey: true,
+    placeholder: 'sk-...',
+  },
+  {
+    value: 'GEMINI',
+    label: 'Gemini',
+    requiresKey: true,
+    placeholder: 'AIza...',
+  },
+] as const;
 
 export interface CustomCriterion {
   name: string;
@@ -56,6 +97,7 @@ export interface CheckSubmission {
   url: string;
   file: File | null;
   customCriteria: CustomCriterion[];
+  llmConfig?: LlmConfig;
 }
 
 // Enable only after the corresponding backend contracts are implemented.
@@ -164,4 +206,15 @@ export function readReport(value: unknown): AnalysisReport {
     throw new Error('Не удалось открыть отчёт. Начните новую проверку.');
   }
   return value as unknown as AnalysisReport;
+}
+
+export function llmConfigError(provider: LlmProvider, apiKey: string): string | null {
+  const key = apiKey.trim();
+  if (provider !== 'OPENROUTER' && !key) {
+    return 'Для выбранного провайдера укажите ваш API-ключ.';
+  }
+  if (key.length > 512 || /[\r\n]/.test(key)) {
+    return 'Некорректный формат API-ключа.';
+  }
+  return null;
 }

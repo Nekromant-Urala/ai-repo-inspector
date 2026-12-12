@@ -1,8 +1,11 @@
 package com.airepo.web.service
 
+import com.airepo.agent.AgentProperties
+import com.airepo.agent.LlmProviderResolver
 import com.airepo.domain.AnalysisReport
 import com.airepo.domain.CheckStatus
 import com.airepo.domain.CustomCriterion
+import com.airepo.domain.LlmRequestConfig
 import com.airepo.domain.RepositorySource
 import com.airepo.domain.SourceType
 import com.airepo.ingestion.ProjectLoader
@@ -12,6 +15,7 @@ import com.airepo.storage.service.ProjectCheckService
 import com.airepo.web.dto.CheckResponse
 import com.airepo.web.dto.CreateCheckRequest
 import com.airepo.web.dto.CustomCriterionDto
+import com.airepo.web.dto.LlmConfigDto
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import java.net.URI
@@ -31,6 +35,9 @@ class CheckOrchestrator(
     private val json: ObjectMapper,
     private val loader: ProjectLoader,
     private val reportService: ReportService,
+    private val agentProperties: AgentProperties,
+    private val llmProviderResolver: LlmProviderResolver,
+    private val llmConfigStore: InMemoryLlmConfigStore,
 ) {
 
     /** Создаёт одну задачу в статусе PENDING вместе с пользовательскими критериями. */
@@ -39,11 +46,45 @@ class CheckOrchestrator(
             throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Недопустимая ссылка")
         }
         val customCriteria = validateAndMapCriteria(req.customCriteria)
+        val llmConfig = validateAndMapLlmConfig(req.llmConfig)
         val source = RepositorySource(type = req.type, value = req.value)
-        return checkService.create(
+        val created = checkService.create(
             source = source,
             customCriteria = customCriteria,
-        ).toResponse()
+        )
+        if (llmConfig != null) {
+            llmConfigStore.put(created.id, llmConfig)
+        }
+        return created.toResponse()
+    }
+
+    fun validateAndMapLlmConfig(dto: LlmConfigDto?): LlmRequestConfig? {
+        if (dto == null) return null
+
+        val key = dto.apiKey?.trim()?.takeIf { it.isNotEmpty() }
+        val model = dto.model?.trim()?.takeIf { it.isNotEmpty() }
+
+        if (key != null && (key.length > 512 || key.any { it == '\r' || it == '\n' })) {
+            throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Некорректный формат API-ключа")
+        }
+        if (model != null && (model.length > 128 || model.any { it == '\r' || it == '\n' })) {
+            throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Некорректное имя модели")
+        }
+
+        val provider = dto.provider
+        if (provider != null &&
+            provider != agentProperties.defaultProvider &&
+            key == null &&
+            !llmProviderResolver.hasServerKey(provider)
+        ) {
+            throw ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "Для провайдера ${provider.name} необходимо указать пользовательский API-ключ",
+            )
+        }
+
+        if (provider == null && key == null && model == null) return null
+        return LlmRequestConfig(provider = provider, apiKey = key, model = model)
     }
 
     /** Проверка валидности URL (вынесена отдельно, чтобы использовать и в списке). */
@@ -143,9 +184,12 @@ class CheckOrchestrator(
      * Запускает анализ синхронно и возвращает готовый отчёт.
      * (Этот метод остаётся для обратной совместимости одиночных проверок).
      */
-    fun run(id: Long): AnalysisReport {
+    fun run(id: Long, llmConfigDto: LlmConfigDto? = null): AnalysisReport {
         val entity = checkService.findById(id)
             ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "Check $id not found")
+
+        val explicitLlmConfig = validateAndMapLlmConfig(llmConfigDto)
+        val effectiveLlmConfig = explicitLlmConfig ?: llmConfigStore.consume(id)
 
         if (!checkService.start(id)) {
             throw ResponseStatusException(HttpStatus.CONFLICT, "Проверка уже запускалась")
@@ -155,7 +199,12 @@ class CheckOrchestrator(
             val customCriteria = checkService.findCustomCriteria(id)
             val loaded = loader.load(source, entity.archive)
             val report = try {
-                reportService.analyze(loaded, checkId = id, customCriteria = customCriteria)
+                reportService.analyze(
+                    loaded = loaded,
+                    checkId = id,
+                    customCriteria = customCriteria,
+                    llmConfig = effectiveLlmConfig,
+                )
             } finally {
                 loaded.close()
             }

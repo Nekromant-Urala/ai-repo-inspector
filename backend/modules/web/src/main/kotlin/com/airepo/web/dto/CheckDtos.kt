@@ -1,11 +1,9 @@
 package com.airepo.web.dto
 
 import com.airepo.domain.CheckStatus
+import com.airepo.domain.LlmProvider
 import com.airepo.domain.SourceType
 
-/**
- * Пользовательский критерий, пришедший с фронта.
- */
 data class CustomCriterionDto(
     val name: String,
     val scale: String,
@@ -13,21 +11,29 @@ data class CustomCriterionDto(
 )
 
 /**
- * Тело запроса на создание задачи проверки.
- *
- * @param type  способ загрузки репозитория: GIT_URL или ARCHIVE
- * @param value URL репозитория либо имя/путь загруженного архива
- * @param customCriteria пользовательские критерии, заданные через форму на фронте
+ * Настройки подключения к внешней LLM, передаваемые с фронта.
+ * Не сохраняются в БД.
  */
+data class LlmConfigDto(
+    val provider: LlmProvider? = null,
+    val apiKey: String? = null,
+    val model: String? = null,
+) {
+    override fun toString(): String =
+        "LlmConfigDto(provider=$provider, apiKey=${if (apiKey.isNullOrBlank()) "<empty>" else "***"}, model=$model)"
+}
+
 data class CreateCheckRequest(
     val type: SourceType,
     val value: String,
     val customCriteria: List<CustomCriterionDto> = emptyList(),
+    val llmConfig: LlmConfigDto? = null,
 )
 
-/**
- * Краткая информация о задаче (для страницы ожидания на фронте).
- */
+data class RunCheckRequest(
+    val llmConfig: LlmConfigDto? = null,
+)
+
 data class CheckResponse(
     val id: Long,
     val status: CheckStatus,

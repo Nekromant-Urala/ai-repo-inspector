@@ -60,10 +60,31 @@ airepo:
 
 agent:
   enabled: ${AGENT_ENABLED:false}
-  base-url: ${AGENT_BASE_URL:http://localhost:11434}
-  model: ${AGENT_MODEL:llama3.2:3b}
+  default-provider: ${AGENT_DEFAULT_PROVIDER:OPENROUTER}
   api-key: ${AGENT_API_KEY:}
-  timeout: ${AGENT_TIMEOUT:300s}
-  max-tokens: ${AGENT_MAX_TOKENS:512}
-  max-chunks: ${AGENT_MAX_CHUNKS:4}
-  chunk-chars: ${AGENT_CHUNK_CHARS:6000}
+  timeout: ${AGENT_TIMEOUT:120s}
+  max-tokens: ${AGENT_MAX_TOKENS:2048}
+  max-tree-files: ${AGENT_MAX_TREE_FILES:300}
+  max-readme-chars: ${AGENT_MAX_README_CHARS:8000}
+  max-selected-files: ${AGENT_MAX_SELECTED_FILES:10}
+  max-file-chars: ${AGENT_MAX_FILE_CHARS:8000}
+  max-total-files-chars: ${AGENT_MAX_TOTAL_FILES_CHARS:40000}
+  open-router-referer: ${OPENROUTER_REFERER:}
+  open-router-title: ${OPENROUTER_TITLE:AI-Repo Inspector}
+  providers:
+    openrouter:
+      base-url: ${OPENROUTER_BASE_URL:https://openrouter.ai/api/v1/chat/completions}
+      model: ${OPENROUTER_MODEL:openai/gpt-4o-mini}
+      api-key: ${OPENROUTER_API_KEY:}
+    openai:
+      base-url: ${OPENAI_BASE_URL:https://api.openai.com/v1/chat/completions}
+      model: ${OPENAI_MODEL:gpt-4o-mini}
+      api-key: ${OPENAI_API_KEY:}
+    deepseek:
+      base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com/chat/completions}
+      model: ${DEEPSEEK_MODEL:deepseek-chat}
+      api-key: ${DEEPSEEK_API_KEY:}
+    gemini:
+      base-url: ${GEMINI_BASE_URL:https://generativelanguage.googleapis.com/v1beta/openai/chat/completions}
+      model: ${GEMINI_MODEL:gemini-2.5-flash}
+      api-key: ${GEMINI_API_KEY:}

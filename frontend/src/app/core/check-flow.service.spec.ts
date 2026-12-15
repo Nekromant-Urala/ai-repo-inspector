@@ -54,6 +54,29 @@ describe('CheckFlowService', () => {
     expect(flow.error()).toContain('Не удалось выполнить проверку');
   }));
 
+  it('после удаления дублей на сервере ожидает одну задачу и не запускает её повторно', fakeAsync(() => {
+    const file = new File(['# repos\r\n  ' + repo + '  \r\n\r\n' + repo], 'repos.txt');
+    void flow.submitBatch(file);
+    const upload = http.expectOne({ method: 'POST', url: '/api/checks/archive' });
+    expect(upload.request.body.has('customCriteria')).toBeFalse();
+    upload.flush([check(7)], { status: 201, statusText: 'Created' });
+    flushMicrotasks();
+
+    tick(2_000);
+    http.expectOne({ method: 'GET', url: '/api/checks/7' }).flush(check(7));
+    flushMicrotasks();
+    expect(flow.batchRows()).toEqual([{ id: 7, url: repo, status: 'В очереди' }]);
+    http.expectNone('/api/checks/7/report');
+
+    tick(2_000);
+    http.expectOne({ method: 'GET', url: '/api/checks/7' }).flush({ ...check(7), status: 'DONE' });
+    flushMicrotasks();
+    http.expectOne({ method: 'GET', url: '/api/checks/7/report' }).flush(report(7));
+    flushMicrotasks();
+    http.expectNone('/api/checks/7/run');
+    expect(flow.batchRows()).toEqual([{ id: 7, url: repo, status: 'Готово', score: 82.5 }]);
+  }));
+
   it('опрашивает задачи независимо и прекращает запросы после завершения или ошибки', fakeAsync(() => {
     const file = new File([[repo, repo + '2', repo + '3'].join('\n')], 'repos.txt');
     void flow.submitBatch(file);

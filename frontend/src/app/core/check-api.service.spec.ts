@@ -27,7 +27,7 @@ describe('CheckApiService', () => {
     expect(await created).toEqual(check(5));
   });
 
-  it('отправляет ZIP без критериев как одну часть multipart', async () => {
+  it('передаёт повреждённый ZIP без критериев и возвращает ошибку 415', async () => {
     const file = new File(['data'], 'project.zip');
     const created = firstValueFrom(api.create({ type: 'ARCHIVE', file, url: '', customCriteria: [] }));
     const request = http.expectOne({ method: 'POST', url: '/api/checks/archive' });
@@ -39,7 +39,8 @@ describe('CheckApiService', () => {
   });
 
   it('передаёт список и критерии одним запросом и читает все созданные задачи', async () => {
-    const file = new File(['data'], 'repos.zip');
+    const second = 'https://gitlab.com/group/second';
+    const file = new File([repo + '\n' + second], 'repos.txt', { type: 'text/plain' });
     const created = firstValueFrom(api.createBatch(file, [criterion]));
     const request = http.expectOne({ method: 'POST', url: '/api/checks/archive' });
     const body: FormData = request.request.body;
@@ -47,9 +48,17 @@ describe('CheckApiService', () => {
     const part = body.get('customCriteria') as Blob;
     expect(part.type).toBe('application/json');
     expect(JSON.parse(await part.text())).toEqual([criterion]);
-    const response = [check(1), check(2, repo + '-two')];
-    request.flush(response);
+    const response = [check(1), check(2, second)];
+    request.flush(response, { status: 201, statusText: 'Created' });
     expect(await created).toEqual(response);
+  });
+
+  it('отклоняет ответ целиком, если среди созданных задач есть некорректная', async () => {
+    const file = new File([repo + '\n' + repo + '-two'], 'repos.txt');
+    const created = firstValueFrom(api.createBatch(file, []));
+    const request = http.expectOne({ method: 'POST', url: '/api/checks/archive' });
+    request.flush([check(1), { ...check(2, repo + '-two'), id: null }], { status: 201, statusText: 'Created' });
+    await expectAsync(created).toBeRejectedWithError(/данные проверки/);
   });
 
   it('не принимает статус или результат запуска другой проверки', async () => {

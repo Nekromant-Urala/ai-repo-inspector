@@ -14,7 +14,7 @@
 |------|------------|
 | Бэкенд | Kotlin, Spring Boot 3, Gradle (многомодульный), Spring Data JPA, PostgreSQL |
 | JDK | 24 |
-| Тесты | JUnit 5, Testcontainers (PostgreSQL в Docker) |
+| Тесты | JUnit 5, Testcontainers (PostgreSQL в Docker), Jasmine и Karma (Chrome Headless) |
 | Фронтенд | Angular 19 (TypeScript), Nginx |
 | Деплой | Docker / docker-compose |
 
@@ -265,6 +265,18 @@ npm start        # dev-сервер на http://localhost:4200
 ---
 
 ## Тесты
+
+### Фронтенд
+
+Для [тестов фронтенда](frontend/README.md#автоматические-тесты) нужен Chrome или Chromium. Бэкенд и Docker можно не запускать.
+
+```bash
+cd frontend
+npm ci
+npm test
+```
+
+### Бэкенд
 
 Обычные тесты (не требуют Docker):
 

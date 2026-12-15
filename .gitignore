@@ -11,6 +11,7 @@ logs/
 ### Node / Angular (frontend) ###
 frontend/node_modules/
 frontend/dist/
+frontend/coverage/
 frontend/.angular/
 frontend/.tmp/
 

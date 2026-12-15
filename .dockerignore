@@ -5,3 +5,4 @@
 frontend/.angular
 frontend/.tmp
 frontend/dist
+frontend/coverage

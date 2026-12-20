@@ -1,7 +1,7 @@
 package com.airepo.analyzer.git
 
 import com.airepo.analyzer.AnalysisContext
-import com.airepo.analyzer.CriterionAnalyzer
+import com.airepo.analyzer.CriterionAnalyzers
 import com.airepo.domain.CriterionResult
 import com.airepo.domain.Finding
 import com.airepo.domain.Severity

@@ -28,6 +28,7 @@ dependencies {
     testRuntimeOnly("com.h2database:h2")
     testImplementation(project(":modules:test-support"))
     testImplementation("org.springframework.boot:spring-boot-starter-test")
+    testImplementation(project(":modules:analyzer-api"))
 }
 
 // Стабильное имя артефакта, чтобы Dockerfile не зависел от версии.

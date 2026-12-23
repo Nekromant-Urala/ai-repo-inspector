@@ -39,7 +39,9 @@ class StructureAnalyzer : CriterionAnalyzer {
             meaningfulRootDirs.any { it == dir.fileName.toString() }
         }
 
+        // Служебные файлы Git не относятся к структуре проекта
         val allFiles = FileUtils.listFilesRecursively(root)
+            .filter { file -> root.relativize(file).none { it.toString() == ".git" } }
         val tooFlat = allFiles.count { it.parent == root } > allFiles.size / 2
 
         if (rootDirs.isEmpty()) {
@@ -53,7 +55,7 @@ class StructureAnalyzer : CriterionAnalyzer {
         }
 
         val dirScore = if (rootDirs.isEmpty()) 0.0
-        else minOf(60.0, meaningful.toDouble() / maxOf(1, meaningfulRootDirs.size / 2) * 60.0)
+        else minOf(100.0, meaningful.toDouble() / maxOf(1, meaningfulRootDirs.size / 2) * 100.0)
         val flatPenalty = if (tooFlat) 20.0 else 0.0
         val score = (dirScore - flatPenalty).coerceIn(0.0, 100.0)
 
